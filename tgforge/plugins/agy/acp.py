@@ -40,14 +40,18 @@ class AcpClient:
         self._stdin.write((json.dumps(message) + "\n").encode())
         await self._stdin.drain()
 
+    def reserve_id(self) -> str:
+        """The id (as text) of a request to send later, `send_request(request_id=…)`."""
+        self._next_id += 1
+        return str(self._next_id)
+
     async def send_request(
-        self, method: str, params: dict, wait: bool = True
+        self, method: str, params: dict, wait: bool = True, request_id: str | None = None
     ) -> tuple[str, asyncio.Future | None]:
         """Send a request; returns its id (as text) and the future its reply resolves
         (the result, or an `AcpError`) — None with `wait=False`, when only
-        `handler.on_reply` takes the reply."""
-        self._next_id += 1
-        request_id = self._next_id
+        `handler.on_reply` takes the reply. `request_id`: an id from `reserve_id`."""
+        request_id = int(request_id) if request_id is not None else int(self.reserve_id())
         reply = asyncio.get_running_loop().create_future() if wait else None
         self._waiting[str(request_id)] = (method, reply)  # before the write: the reader may answer
         message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}

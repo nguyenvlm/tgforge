@@ -13,6 +13,10 @@ from tgforge.plugins.agent.session import (
     BlockDone,
     Compacted,
     MessageDone,
+    Option,
+    PermissionRequest,
+    Question,
+    QuestionRequest,
     StepStart,
     TextDelta,
     ThoughtDelta,
@@ -21,6 +25,15 @@ from tgforge.plugins.agent.session import (
     Usage,
     apply,
 )
+
+# the tools the permission prompt option adds besides AskUserQuestion: each needs a UI this
+# window does not have, so each is refused
+UNSUPPORTED_TOOLS = ("EnterPlanMode", "ExitPlanMode", "SendToProject", "SendToProjectContext")
+QUESTION_TOOL = "AskUserQuestion"
+DENY_MESSAGE = "The user denied this tool call."
+UNSUPPORTED_MESSAGE = "not available in this window"
+MULTI_SELECT_MESSAGE = "ask in chat instead"
+ALLOW, DENY = "allow", "deny"  # a permission's option values
 
 _STEP_START = StepStart()
 _MESSAGE_DONE = MessageDone()
@@ -225,3 +238,45 @@ def result_context_window(ev: dict, model: str) -> int | None:
         if wanted and (wanted.startswith(name) or name.startswith(wanted)):
             return window
     return max(windows.values())
+
+
+def permission_event(request_id: str, request: dict) -> PermissionRequest:
+    """A `can_use_tool` request for a tool → the neutral permission request."""
+    options = [Option("Allow", ALLOW, True), Option("Deny", DENY)]
+    # the call itself (a Bash command), not the model's description of it
+    shown = {k: v for k, v in (request.get("input") or {}).items() if k != "description"}
+    return PermissionRequest(
+        request_id, tool_line(request.get("tool_name") or "tool", shown), options
+    )
+
+
+def question_event(request_id: str, request: dict) -> QuestionRequest | None:
+    """A `can_use_tool` request for AskUserQuestion → the neutral question request; None
+    when it holds a multi-select question or no question."""
+    questions = (request.get("input") or {}).get("questions") or []
+    if not questions or any(q.get("multiSelect") for q in questions):
+        return None
+    return QuestionRequest(
+        request_id,
+        [
+            Question(q["question"], [Option(o["label"], o["label"]) for o in q["options"]])
+            for q in questions
+        ],
+    )
+
+
+def control_answer(request: dict, picks: list[str] | None) -> dict:
+    """The `response` of a `can_use_tool` request for the user's picks: a permission's
+    `allow` / `deny`, a question's answers (each question's text → its pick) in the
+    input sent back, None (cancelled) a deny that interrupts."""
+    tool_input = request.get("input") or {}
+    if picks is None:
+        return {"behavior": DENY, "message": "cancelled", "interrupt": True}
+    if request.get("tool_name") == QUESTION_TOOL:
+        answers = {
+            q["question"]: pick for q, pick in zip(tool_input["questions"], picks, strict=True)
+        }
+        return {"behavior": ALLOW, "updatedInput": {**tool_input, "answers": answers}}
+    if picks[0] == ALLOW:
+        return {"behavior": ALLOW, "updatedInput": tool_input}
+    return {"behavior": DENY, "message": DENY_MESSAGE}

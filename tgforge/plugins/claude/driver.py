@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 
 from tgforge.base.kernel import kill_file_holders, launch, notice_exception, reap
+from tgforge.plugins.agent.session import RequestClosed
 from tgforge.plugins.agent.window import (
     TURN_IDLE,
     TURN_KEPT,
@@ -30,12 +31,20 @@ from tgforge.plugins.agent.window import (
 from tgforge.plugins.claude import background, setup
 from tgforge.plugins.claude.config import DEFAULT_MODELS, claude_bin, claude_dir
 from tgforge.plugins.claude.events import (
+    DENY,
+    MULTI_SELECT_MESSAGE,
+    QUESTION_TOOL,
+    UNSUPPORTED_MESSAGE,
+    UNSUPPORTED_TOOLS,
     apply_event,
+    control_answer,
     has_background_launch,
     is_notification_result,
     is_prompt_replay,
     mirror_parse,
+    permission_event,
     prompt_block_count,
+    question_event,
     rate_limit_windows,
     result_context_window,
 )
@@ -46,8 +55,11 @@ CONTROL_TIMEOUT = 10.0  # seconds to wait for the CLI's answer to a control requ
 PROJECT_DIR_MAX = 200  # the CLI's longest project dir name kept whole
 READER_TEARDOWN_WAIT = 5.0  # seconds an ended process's reader gets to finish its teardown
 
-# Claude CLI --permission-mode values, passed on every spawn. The app default is
-# `auto` (a bot has no human to answer prompts); set it on the plugin or via /mode.
+# Claude CLI --permission-mode values, passed on every spawn together with
+# `--permission-prompt-tool stdio`: every other mode sends each permission ask and each
+# question to the window's user as buttons; `bypassPermissions` sends no permission ask but
+# still the questions; `dontAsk` sends nothing (the CLI denies a question itself, so that
+# window shows none). The app default is `auto`; set it on the plugin or via /mode.
 PERMISSION_MODES = ("auto", "acceptEdits", "bypassPermissions", "dontAsk", "manual", "plan")
 DEFAULT_PERMISSION_MODE = "auto"
 
@@ -88,6 +100,8 @@ class ClaudeTopic(AgentTopic):
         self.reader_task: asyncio.Task | None = None
         self.ended_proc = None  # the process the window ended: gone for it at once
         self.control_waiters: dict[str, asyncio.Future] = {}  # request_id → its response
+        # request id → (the process that sent it, its `can_use_tool` request): what answers it
+        self.asks: dict[str, tuple[object, dict]] = {}
         self.background_probe_at = 0.0
 
     # ── Session env ────────────────────────────────────────────────
@@ -220,6 +234,7 @@ class ClaudeTopic(AgentTopic):
             cmd += ["--effort", self.effort]
         cmd += ["--session-id", self.session_id] if is_new else ["--resume", self.session_id]
         cmd += ["--permission-mode", self.plugin.permission_mode]
+        cmd += ["--permission-prompt-tool", "stdio"]  # each ask comes back as `can_use_tool`
         prompt_file = system_prompt_file(Path(self.workspace))
         if prompt_file is not None:
             cmd += ["--system-prompt-file", str(prompt_file)]
@@ -238,6 +253,7 @@ class ClaudeTopic(AgentTopic):
             limit=16 * 1024 * 1024,
         )
         self.proc = proc
+        self.asks = {}
         self.owned = True
         self.reader_task = asyncio.create_task(self._reader())
         self._arm_heartbeat()
@@ -257,19 +273,25 @@ class ClaudeTopic(AgentTopic):
             await asyncio.wait({reader})
 
     async def _write_prompt(self, prompt: str):
-        # A queued write can race the reader's teardown (which closes stdin + kills the
-        # proc outside the lock); drop it safely rather than throwing out of the handler.
+        await self._write_line(
+            {
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+            }
+        )
+
+    async def _write_line(self, obj: dict) -> bool:
+        """Write one stream-json line to the CLI; False when it is gone. A write can race
+        the reader's teardown (which closes stdin + kills the proc outside the lock); it
+        is dropped safely rather than thrown out of the handler."""
         if self.proc is None or self.proc.returncode is not None or self.proc.stdin.is_closing():
-            return
-        obj = {
-            "type": "user",
-            "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
-        }
+            return False
         try:
             self.proc.stdin.write((json.dumps(obj) + "\n").encode())
             await self.proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
+            return False
+        return True
 
     async def _reader(self):
         has_background_tasks = False
@@ -286,6 +308,14 @@ class ClaudeTopic(AgentTopic):
                 t = ev.get("type")
                 if t == "control_response":
                     self._resolve_control(ev)
+                    continue
+                if t == "control_request":
+                    await self._on_control_request(ev)
+                    continue
+                if t == "control_cancel_request":  # the CLI withdrew a request
+                    request_id = ev.get("request_id", "")
+                    self.asks.pop(request_id, None)  # nothing is answered to a withdrawn one
+                    await self.on_event(RequestClosed(request_id))
                     continue
                 if not self.turn_open and t in ("assistant", "stream_event"):
                     self._open_next_turn()
@@ -342,10 +372,55 @@ class ClaudeTopic(AgentTopic):
             notice_exception(self._core.notice, self.window, "CLI reader", error)
         finally:
             self._fail_control_waiters()
+            self.asks = {}
             await self._process_exited()
             self.proc = None
             self.reader_task = None
             self._save()
+
+    # ── Asks: the CLI's `can_use_tool` requests ────────────────────
+    async def _on_control_request(self, ev: dict) -> None:
+        """A `can_use_tool` request: a question or a permission goes to the window (its
+        reader never waits for the user); a tool this window can't serve (the plan-mode
+        tools, a multi-select question) is refused at once."""
+        request_id, request = ev.get("request_id", ""), ev.get("request") or {}
+        tool = request.get("tool_name")
+        if request.get("subtype") != "can_use_tool":
+            await self._respond_control(
+                {"subtype": "error", "request_id": request_id, "error": "unsupported request"}
+            )
+            return
+        if tool in UNSUPPORTED_TOOLS:
+            await self._answer_control(
+                request_id, {"behavior": DENY, "message": UNSUPPORTED_MESSAGE}
+            )
+            return
+        if tool == QUESTION_TOOL:
+            event = question_event(request_id, request)
+            if event is None:
+                message = {"behavior": DENY, "message": MULTI_SELECT_MESSAGE}
+                await self._answer_control(request_id, message)
+                return
+        else:
+            event = permission_event(request_id, request)
+        self.asks[request_id] = (self.proc, request)
+        await self.on_event(event)
+
+    async def _answer_control(self, request_id: str, response: dict) -> bool:
+        return await self._respond_control(
+            {"subtype": "success", "request_id": request_id, "response": response}
+        )
+
+    async def _respond_control(self, response: dict) -> bool:
+        return await self._write_line({"type": "control_response", "response": response})
+
+    async def backend_answer(self, request_id: str, picks: list[str] | None) -> bool:
+        """Answer a `can_use_tool` request on the process that sent it: a permission's
+        allow or deny, a question's picks, or cancelled (a deny that interrupts)."""
+        ask = self.asks.pop(request_id, None)
+        if ask is None or ask[0] is not self.proc or not self.backend_alive():
+            return False
+        return await self._answer_control(request_id, control_answer(ask[1], picks))
 
     # ── Usage: quota ───────────────────────────────────────────────
     def _note_quota(self, ev: dict) -> None:

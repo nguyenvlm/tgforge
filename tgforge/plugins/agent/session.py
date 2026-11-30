@@ -59,11 +59,13 @@ class ToolStart:
 
 @dataclass(slots=True)
 class ToolEnd:
-    """A tool call ends: `status` is `completed` or `failed`; `output` its text."""
+    """A tool call ends: `status` is `completed` or `failed`; `output` its text;
+    `denied` names the call (its command) when the user denied it."""
 
     id: str
     status: str
     output: str = ""
+    denied: str | None = None
 
 
 @dataclass(slots=True)
@@ -123,6 +125,50 @@ class PromptFolded:
     prompt_id: str
 
 
+@dataclass(slots=True)
+class Option:
+    """One button of a request: its label, the value the backend takes back, and
+    whether picking it grants the request."""
+
+    label: str
+    value: str
+    allows: bool = False
+
+
+@dataclass(slots=True)
+class PermissionRequest:
+    """The agent asks to run a tool call: `tool` is the call as one line (its command
+    included), `options` the buttons the agent offers, in its order."""
+
+    id: str
+    tool: str
+    options: list[Option]
+
+
+@dataclass(slots=True)
+class Question:
+    """One question of a request: its text and its choices (one button each)."""
+
+    text: str
+    options: list[Option]
+
+
+@dataclass(slots=True)
+class QuestionRequest:
+    """The agent asks the user one or more single-choice questions; it gets the picks
+    once every question is answered."""
+
+    id: str
+    questions: list[Question]
+
+
+@dataclass(slots=True)
+class RequestClosed:
+    """The agent withdrew request `id` (it needs no answer any more)."""
+
+    id: str
+
+
 TURN_EVENTS = (
     TextDelta,
     ThoughtDelta,
@@ -154,8 +200,10 @@ class TurnState:
     tok_latest: int = 0
     compacted: bool = False
     awaits_replay: bool = False  # opened for a user prompt whose replay has not come
+    ending: bool = False  # `_end_turn` claimed it: a second end of the same turn is a no-op
     prompt_id: str | None = None  # the prompt the turn runs under now (its newest)
     tool_entries: dict[str, int] = field(default_factory=dict)  # tool id → timeline index
+    denied: tuple[int, str] | None = None  # the newest user-denied call: (timeline index, command)
     _think_delta_seen: bool = False  # did the current message stream thinking deltas
 
 
@@ -202,6 +250,8 @@ def apply(st: TurnState, ev) -> None:
         st.timeline.append(("tool", tool_line(ev.name, ev.input)))
     elif kind is ToolEnd:
         index = st.tool_entries.get(ev.id)
+        if ev.denied is not None and index is not None:
+            st.denied = (index, ev.denied)
         if ev.status == "failed" and index is not None:
             line = st.timeline[index][1]
             st.timeline[index] = ("tool", f"{line}\n✗ {ev.output}" if ev.output else f"{line} ✗")
@@ -217,6 +267,13 @@ def last_text(st: TurnState) -> str:
     if st.timeline and st.timeline[-1][0] == "text":
         return st.timeline[-1][1]
     return ""
+
+
+def _ends_denied(st: TurnState) -> bool:
+    """Whether the turn's last step is the call the user denied (only thinking after it)."""
+    if st.denied is None:
+        return False
+    return all(kind == "thinking" for kind, _text in st.timeline[st.denied[0] + 1 :])
 
 
 def finalize_answer(
@@ -247,6 +304,8 @@ def finalize_answer(
         answer = f"⚠️ {agent} ended with an error ({subtype}). Send again to retry."
     elif st.compacted:
         answer = "(context compacted)"
+    elif _ends_denied(st):
+        answer = f"⚠️ {agent} stopped: {st.denied[1]} was denied"
     else:
         answer = "(no reply)"
     answer, options = extract_suggestions(answer)

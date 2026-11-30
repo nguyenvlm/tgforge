@@ -21,6 +21,12 @@ ACP = {
     row["name"]: row["message"]
     for row in map(json.loads, (FIXTURES / "agy_acp.jsonl").read_text().splitlines())
 }
+ACP.update(  # the permission and question requests, captured from agy 1.5.18
+    {
+        row["name"]: row["message"]
+        for row in map(json.loads, (FIXTURES / "agy_acp_requests.jsonl").read_text().splitlines())
+    }
+)
 STEPS = {
     row["name"]: row["step"]
     for row in map(json.loads, (FIXTURES / "agy_transcript.jsonl").read_text().splitlines())

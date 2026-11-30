@@ -41,7 +41,8 @@ SITES = {
     ("base/kernel.py", "error_text"): "an exception whose text can't be read is named by its "
     "type alone",
     ("base/app.py", "start"): "closing a platform at shutdown: no window is served anymore",
-    ("plugins/agent/window.py", "step"): "hands the exception to the caller awaiting the step",
+    ("plugins/agent/window.py", "step"): "hands the exception to the caller awaiting the step "
+    "(with no caller left it re-raises to the step runner, which notices it)",
     ("plugins/agent/window.py", "submit"): "a CLI that fails to launch is reported in the "
     "window: there is no session to tell",
     ("plugins/agent/window.py", "_one_shot"): "a `!` command's failure is its result, shown "

@@ -55,7 +55,8 @@ def test_env_tag_drops_service_when_unset(tmp_path):
 def test_brief_is_the_invariant_guidance_only():
     # the dynamic locator lives in _env_tag; the constant holds no bot identity and
     # no consumer-specific rules (those come from Claude(brief=) / the bot-home file)
-    assert SESSION_BRIEF.startswith("Interactive tools")
+    assert SESSION_BRIEF.startswith("Always end your message")
+    assert "AskUserQuestion" not in SESSION_BRIEF  # the window now forwards questions
     assert "via Telegram bot" not in SESSION_BRIEF
     assert "worktree" not in SESSION_BRIEF
     assert "main checkout" not in SESSION_BRIEF
