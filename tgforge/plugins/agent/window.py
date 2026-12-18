@@ -73,7 +73,10 @@ from tgforge.plugins.agent.session import (
     TURN_EVENTS,
     JobEnded,
     JobStarted,
+    PermissionRequest,
     PromptFolded,
+    QuestionRequest,
+    RequestClosed,
     Title,
     TurnState,
     Usage,
@@ -96,16 +99,20 @@ PANEL_FRAME = "background"  # the bottom frame holding the background-jobs panel
 UNDELIVERED_NOTE = (
     "⚠️ not delivered — the session process exited before reading this message. Send it again."
 )
+# how a request's messages settle when no tap answers them (`{agent}`: the agent's name)
+REQUEST_CANCELLED = "✖️ cancelled"
+REQUEST_CLOSED = "closed by {agent}"
+REQUEST_ENDED = "⏹ {agent} ended before an answer"
 # what `_end_turn` decided for the process
 TURN_QUEUED = "queued"  # a queued message runs next: the process stays
 TURN_KEPT = "kept"  # idle with background jobs: kept until RELEASE_IDLE_SEC
 TURN_IDLE = "idle"  # idle, nothing running: the backend ends the process
+TURN_ENDED = "ended"  # the turn is already ending (its first end holds the decision)
 
 
 # the session note's rules; `{…}` fields are the window's platform and its limits
 SESSION_BRIEF = (
-    "Interactive tools (AskUserQuestion) are unavailable — "
-    "when a decision is needed, state it plainly and stop. Always end your message "
+    "Always end your message "
     "with one line `[[suggest]] reply one | reply two | reply three` predicting the "
     "user's three most probable next replies — the bot turns each into a button "
     "that sends that text as the user's next message. Files the user attaches or "
@@ -230,6 +237,16 @@ def resolve_roots(globs: list[str]) -> list[Path]:
     return out
 
 
+@dataclasses.dataclass
+class OpenRequest:
+    """A request of the agent waiting for the user: the task asking it, and the note its
+    messages settle with when the task is cancelled instead of tapped."""
+
+    event: PermissionRequest | QuestionRequest
+    task: asyncio.Task | None = None
+    ending: str | None = None
+
+
 class AgentTopic(Topic):
     """The neutral agent window. A backend subclass sets the class attributes below and
     implements the backend boundary (`backend_*`) and the session-file hooks."""
@@ -280,6 +297,7 @@ class AgentTopic(Topic):
         self.pending_notices: dict[tuple, Notice] = {}
         self.notice_prompt_open = False
         self.notice_task: asyncio.Task | None = None
+        self.requests: dict[str, OpenRequest] = {}  # request id → the one waiting for the user
         self.cancel_requested = False
         self.cancel_msg_id: int | None = None  # the "cancelling…" bubble, settled at turn end
         self.turn = TurnState()
@@ -324,6 +342,12 @@ class AgentTopic(Topic):
 
     async def backend_set_option(self, name: str, value: str | None) -> None:
         """A per-window `model` / `effort` or the app-wide `mode` changed."""
+        raise NotImplementedError
+
+    async def backend_answer(self, request_id: str, picks: list[str] | None) -> bool:
+        """Answer the agent's request `request_id` with the user's picks (the `value` of
+        each pick, one per question; a permission has one), or None for cancelled. False
+        when the process that sent it is gone: nothing is written, never to a later one."""
         raise NotImplementedError
 
     async def backend_stop_job(self, job_id: str, task: dict) -> None:
@@ -574,6 +598,9 @@ class AgentTopic(Topic):
                 self.on_notice(Notice(**fields))
 
     async def on_close(self):
+        await self._end_requests(
+            REQUEST_ENDED.format(agent=self.agent_name)
+        )  # settled before the window goes
         for t in (
             self.heartbeat_task,
             self.mirror_task,
@@ -662,16 +689,26 @@ class AgentTopic(Topic):
     async def run_message_call(self, call):
         """Every message this window posts or deletes (its `send` family, and the
         kernel's menus and prompts) runs as a send step, returning its result; directly
-        when already inside one (a step never waits on a later step)."""
+        when already inside one (a step never waits on a later step). A step whose caller
+        left (was cancelled) before it started posts nothing, and one whose caller left
+        mid-call raises no notice for the caller leaving (`Kernel._in_window` settles what
+        such a call posted); the call's own error is still logged and noticed."""
         if asyncio.current_task() in self.send_steps:
             return await call()
         done = asyncio.get_running_loop().create_future()
 
         async def step():
+            if done.done():  # the caller left while the step was queued: nothing is posted
+                return
             try:
-                done.set_result(await call())
+                result = await call()
             except Exception as exc:
+                if done.done():  # no caller to hand it to: the runner logs and notices it
+                    raise
                 done.set_exception(exc)
+                return
+            if not done.done():  # a caller that left mid-call has no use for the result
+                done.set_result(result)
 
         task = self._send_in_order(step)
         # a step cancelled (the window closed), even before it started, releases its caller
@@ -829,6 +866,9 @@ class AgentTopic(Topic):
         final bubble (drop the spinner, keep the timeline) so nothing is left mid-render;
         the session revives and re-mirrors after the restart."""
         self._save_notices()  # held for the next prompt, which comes after the restart
+        await self._end_requests(
+            REQUEST_ENDED.format(agent=self.agent_name)
+        )  # no tap can answer a request past the restart
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._sent(), SHUTDOWN_FLUSH)
         turn = self.turn
@@ -885,6 +925,124 @@ class AgentTopic(Topic):
             self.agent_title = ev.text  # for a bare `/rename`; the topic name stays
         elif kind is PromptFolded:
             self._fold_prompt(ev.prompt_id)
+        elif kind in (PermissionRequest, QuestionRequest):
+            self._open_request(ev)
+        elif kind is RequestClosed:
+            self._close_requests(REQUEST_CLOSED.format(agent=self.agent_name), ev.id)
+
+    # ── Requests: the agent asks the user ──────────────────────────
+    def _open_request(self, event: PermissionRequest | QuestionRequest) -> None:
+        """The agent waits for the user: a task asks it (never the reader, which keeps
+        reading the agent), one message per question with a button per choice. It waits
+        until a tap, `_close_requests` or `_end_requests`; the picks go to the agent
+        through `backend_answer`."""
+        if event.id in self.requests:
+            return
+        pending = OpenRequest(event)
+        self.requests[event.id] = pending
+        pending.task = asyncio.create_task(self._ask_request(pending))
+        pending.task.add_done_callback(lambda _task: self._forget_request(pending))
+
+    def _forget_request(self, pending: OpenRequest) -> None:
+        if self.requests.get(pending.event.id) is pending:
+            del self.requests[pending.event.id]
+
+    def _request_prompts(self, pending: OpenRequest) -> list[tuple[str, list, object]]:
+        """Each message of a request: its text, its (label, value) buttons and the
+        `announce` that rewrites it to the pick, or to how the request ended."""
+        event = pending.event
+        if isinstance(event, QuestionRequest):
+            asks = [(q.text, q.options) for q in event.questions]
+        else:
+            head = f"🔐 {self.agent_name} asks to run:\n\n{code_block(event.tool)}"
+            asks = [(head, event.options)]
+
+        def announcer(text, options):
+            def announce(label):
+                if label is None:
+                    closed = REQUEST_CLOSED.format(agent=self.agent_name)
+                    return f"{text}\n\n{pending.ending or closed}"
+                if isinstance(event, PermissionRequest):
+                    allows = next(o.allows for o in options if o.label == label)
+                    return f"{text}\n\n{'✅ allowed' if allows else '⛔ denied'}"
+                return f"{text}\n\n✔ {label}"
+
+            return announce
+
+        return [
+            (text, [(o.label, o.value) for o in options], announcer(text, options))
+            for text, options in asks
+        ]
+
+    async def _ask_request(self, pending: OpenRequest) -> None:
+        prompts = self._request_prompts(pending)
+        shown = 0
+
+        async def on_shown(_message_id):  # every message is out: the card moves below them
+            nonlocal shown
+            shown += 1
+            if shown == len(prompts):
+                await self._move_card_below()
+
+        asks = [
+            asyncio.ensure_future(
+                self.ask_buttons(
+                    text, options, timeout=None, announce=announce, cancel=False, on_shown=on_shown
+                )
+            )
+            for text, options, announce in prompts
+        ]
+        unrendered = False
+        try:
+            waiting = set(asks)
+            while waiting and not unrendered:
+                done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                # a message that never rendered cannot be answered: the others stop waiting
+                unrendered = any(task.result()[0] is None for task in done)
+            if unrendered:
+                pending.ending = pending.ending or REQUEST_CANCELLED
+        finally:  # a cancelled request cancels each of its prompts, which settle themselves
+            for task in asks:
+                task.cancel()
+            await asyncio.gather(*asks, return_exceptions=True)
+        values = None if unrendered else [task.result()[0] for task in asks]
+        await self.backend_answer(pending.event.id, values)
+
+    async def _move_card_below(self) -> None:
+        """A request's messages are out: the live card moves below them, so the finalized
+        reply stays the bottom-most message of the turn."""
+        async with self.lock:  # atomic vs the finalize boundary
+            if self.turn_open:
+                self._reorder_holder()
+
+    def _name_ending(self, note: str) -> None:
+        """Every waiting request settles with `note` unless one is already named: the
+        first reason to end it stays (a cancel the agent then closes is still a cancel)."""
+        for pending in self.requests.values():
+            pending.ending = pending.ending or note
+
+    def _close_requests(self, note: str, request_id: str | None = None) -> list[asyncio.Task]:
+        """Stop asking `request_id` (every waiting request when None) with no answer
+        written: its messages settle with `note` and lose their buttons. Never waits;
+        returns the tasks that settle them."""
+        tasks = []
+        for pending in list(self.requests.values()):
+            if request_id in (None, pending.event.id) and pending.task is not None:
+                pending.ending = pending.ending or note
+                pending.task.cancel()
+                tasks.append(pending.task)
+        return tasks
+
+    async def _end_requests(self, note: str) -> None:
+        """`_close_requests`, then wait until every message is settled."""
+        await asyncio.gather(*self._close_requests(note), return_exceptions=True)
+
+    async def _cancel_requests(self, ids: list[str]) -> None:
+        """`/cancel`: the agent gets a cancelled answer to each request still waiting,
+        and its messages settle as cancelled."""
+        for request_id in ids:  # the agent may have closed it already: the backend knows
+            await self.backend_answer(request_id, None)
+        await self._end_requests(REQUEST_CANCELLED)
 
     def _fold_prompt(self, prompt_id: str) -> None:
         """The queued prompt `prompt_id` joined the running turn: its ack goes, the card
@@ -912,9 +1070,15 @@ class AgentTopic(Topic):
         `submit()` what the process does — a message after the boundary either queued
         here (busy still True → pending_writes) or, once the process ends, respawns a
         fresh one, never writing to a process being ended. `keep`: background work was
-        launched this turn. Returns TURN_QUEUED, TURN_KEPT or TURN_IDLE."""
+        launched this turn. Returns TURN_QUEUED, TURN_KEPT or TURN_IDLE; TURN_ENDED when
+        another end of this turn already runs (it may still wait for the lock), which then
+        decides alone: a turn ends once, whichever paths reach here."""
         if not self.turn_open:
             self._open_next_turn()
+        if self.turn.ending:
+            return TURN_ENDED
+        self.turn.ending = True  # claimed before the first await: no second end passes
+        self._close_requests(REQUEST_CLOSED.format(agent=self.agent_name))  # the turn is over
         await self._finalize_turn(
             result_text, subtype=subtype, is_error=is_error, context_window=context_window
         )
@@ -944,6 +1108,7 @@ class AgentTopic(Topic):
         if self.release_task is not None:
             self.release_task.cancel()
             self.release_task = None
+        self._close_requests(REQUEST_ENDED.format(agent=self.agent_name))  # no answer, ever
         await self._stop_heartbeat()  # own the card before warn_interrupted paints it
         self._warn_interrupted()
         await self._settle_cancel_note()  # a cancel that ended via a dead proc
@@ -1558,9 +1723,12 @@ class AgentTopic(Topic):
             if self.cancel_requested:
                 await self.send("already cancelling...")  # one interrupt is enough
                 return
+            waiting = list(self.requests)
+            self._name_ending(REQUEST_CANCELLED)  # before the agent's own close can name it
             await self._interrupt()
             self.cancel_msg_id = await self.send("cancelling...")
             await self.backend_cancelled()
+            await self._cancel_requests(waiting)
             return
         running = sum(1 for t in self.background_tasks.values() if t["done"] is None)
         if running:

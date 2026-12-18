@@ -32,6 +32,7 @@ from tgforge.base.kernel import (
 from tgforge.plugins.agent import background as jobs
 from tgforge.plugins.agent.session import (
     PromptFolded,
+    RequestClosed,
     TokenTotal,
     ToolEnd,
     Usage,
@@ -75,6 +76,8 @@ QUOTA_POLL_TIMEOUT = 30.0
 # ours: how long `session/close` may take to answer before the window kills the process
 # (the captured session/new and session/load answered in 1.5-1.7 s)
 CLOSE_TIMEOUT = 5.0
+# the text of agy's error reply to a prompt sent while a permission or question waits
+PROMPT_BUSY = "is waiting for a permission or question answer"
 OFFERED_MODELS = "offered_models"  # the plugin-store key of the models agy lists
 QUOTA_POLL_INTERVAL = 60.0  # seconds between two `/usage` polls of one account (user-set)
 
@@ -96,6 +99,11 @@ class AgyTopic(AgentTopic):
         self.transcript_task: asyncio.Task | None = None
         self.stream = backend.StreamState()
         self.prompts: list[str] = []  # the outstanding session/prompt ids, in send order
+        # prompts agy would refuse while a request waits (id reserved, params): sent once
+        # no request waits; their ids are in `prompts` already
+        self.held_prompts: list[tuple[str, dict]] = []
+        self.prompt_params: dict[str, dict] = {}  # the params of each outstanding prompt
+        self.asks: dict[str, backend.OpenAsk] = {}  # request id → what answers it
         self.loading = False  # a session/load runs: its history replay is dropped
         self.applied: dict[str, str] = {}  # config option → the value the session has
         self.spawned_mode: str | None = None  # the permission mode the process runs in
@@ -261,10 +269,16 @@ class AgyTopic(AgentTopic):
         self.acp = AcpClient(self.proc.stdout, self.proc.stdin, self)
         self.stream = backend.StreamState()
         self.prompts = []
+        self.held_prompts = []
+        self.prompt_params = {}
+        self.asks = {}
         self.applied = {}
         self.owned = True
         self.reader_task = asyncio.create_task(self._reader())
-        await self.acp.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        await self.acp.request(
+            "initialize",
+            {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}},
+        )
         system_append = self._system_append()
         note_hash = hashlib.sha256(system_append.encode()).hexdigest()
         meta = {"antigravity": {"systemPrompt": {"append": system_append}}}
@@ -321,12 +335,17 @@ class AgyTopic(AgentTopic):
                 data = base64.b64encode(path.read_bytes()).decode()
                 blocks.append({"type": "image", "mimeType": mime, "data": data})
         params = {"sessionId": self.session_id, "prompt": blocks}
-        try:
-            prompt_id, _ = await self.acp.send_request("session/prompt", params, wait=False)
-        except RuntimeError as error:  # AcpError: the process is going; its reader's
-            # teardown reports each queued message as not delivered
-            LOGGER.warning("agy (%s): prompt not sent: %s", self.name, error)
-            return None
+        if self.requests:  # agy refuses a prompt while a request waits: it goes after
+            prompt_id = self.acp.reserve_id()
+            self.held_prompts.append((prompt_id, params))
+        else:
+            try:
+                prompt_id, _ = await self.acp.send_request("session/prompt", params, wait=False)
+            except RuntimeError as error:  # AcpError: the process is going; its reader's
+                # teardown reports each queued message as not delivered
+                LOGGER.warning("agy (%s): prompt not sent: %s", self.name, error)
+                return None
+        self.prompt_params[prompt_id] = params
         self.prompts.append(prompt_id)
         return prompt_id
 
@@ -347,6 +366,39 @@ class AgyTopic(AgentTopic):
             self._respawn_idle()  # a process running a job keeps it: the next spawn's
         elif self.backend_alive() and not self.busy:
             await self._sync_options()  # a reset to default sends the session's own
+
+    async def backend_answer(self, request_id: str, picks: list[str] | None) -> bool:
+        """Answer a permission or a question form on the process that sent it; a Deny
+        marks its tool call denied (its failed update then names the denial)."""
+        ask = self.asks.pop(request_id, None)
+        if ask is None or ask.client is not self.acp or not self.backend_alive():
+            return False
+        if ask.keys:  # a question form
+            if picks is None:
+                result = {"action": "cancel"}
+            else:
+                result = {"action": "accept", "content": dict(zip(ask.keys, picks, strict=True))}
+        elif picks is None:
+            result = {"outcome": {"outcome": "cancelled"}}
+        else:
+            if not ask.allows.get(picks[0]) and ask.tool_id:
+                self.stream.denied.add(ask.tool_id)
+            result = {"outcome": {"outcome": "selected", "optionId": picks[0]}}
+        await ask.client.respond(ask.rpc_id, result)
+        if not any(other != request_id for other in self.requests):
+            await self._send_held_prompts()
+        return True
+
+    async def _send_held_prompts(self) -> None:
+        """No request waits any more: the prompts held for it go to agy."""
+        held, self.held_prompts = self.held_prompts, []
+        for prompt_id, params in held:
+            try:
+                await self.acp.send_request(
+                    "session/prompt", params, wait=False, request_id=prompt_id
+                )
+            except RuntimeError as error:  # AcpError: the process is going
+                LOGGER.warning("agy (%s): held prompt not sent: %s", self.name, error)
 
     def backend_end(self) -> None:
         """End the process; agy takes its jobs' trees down with it (measured), and the
@@ -411,6 +463,9 @@ class AgyTopic(AgentTopic):
             self.proc = None
             self.acp = None
             self.prompts = []
+            self.held_prompts = []
+            self.prompt_params = {}
+            self.asks = {}
             self.reader_task = None
             self._save()
 
@@ -438,27 +493,42 @@ class AgyTopic(AgentTopic):
         await self.on_event(event)
 
     async def on_request(self, request_id, method: str, params: dict) -> None:
-        if method != "session/request_permission":
+        """A permission or a question of agy: reported to the window (which asks the user
+        and answers through `backend_answer`), never waited for here. A question agy
+        cannot get answered (multi-select) is refused, so agy asks in chat."""
+        key = str(request_id)
+        if method == "session/request_permission":
+            event, ask = backend.permission_event(key, params)
+        elif method == "elicitation/create":
+            parsed = backend.elicitation_event(key, params)
+            if parsed is None:
+                error = {"code": -32601, "message": "multi-select not supported; ask in chat"}
+                await self.acp.respond(request_id, error=error)
+                return
+            event, ask = parsed
+        else:
             error = {"code": -32601, "message": f"method not supported: {method}"}
             await self.acp.respond(request_id, error=error)
             return
-        # the window has no one to ask: every ask is denied (and shown in the timeline)
-        options = params.get("options") or []
-        deny = next((o["optionId"] for o in options if o.get("kind") == "reject_once"), None)
-        deny = deny or next((o["optionId"] for o in options if "reject" in o.get("kind", "")), None)
-        tool_id = (params.get("toolCall") or {}).get("toolCallId")
-        if tool_id:
-            self.stream.denied.add(tool_id)
-        if deny is None:
-            await self.acp.respond(request_id, {"outcome": {"outcome": "cancelled"}})
-        else:
-            await self.acp.respond(
-                request_id, {"outcome": {"outcome": "selected", "optionId": deny}}
-            )
+        ask.client, ask.rpc_id = self.acp, request_id
+        self.asks[key] = ask
+        await self.on_event(event)
 
     async def on_reply(self, request_id: str, method: str, result, error) -> None:
         if method != "session/prompt" or request_id not in self.prompts:
             return
+        if error is not None and PROMPT_BUSY in (error.get("message") or ""):
+            # a request reached agy first: this prompt goes again once it is answered
+            self.held_prompts.append((request_id, self.prompt_params[request_id]))
+            if not self.requests:
+                await self._send_held_prompts()
+            return
+        self.prompt_params.pop(request_id, None)
+        if self.held_prompts:  # a reply ends the request that held them back
+            await self._send_held_prompts()
+        for ask_id in list(self.asks):  # agy closes its requests with the prompt
+            del self.asks[ask_id]  # nothing is answered to a closed one
+            await self.on_event(RequestClosed(ask_id))
         index = self.prompts.index(request_id)
         later = self.prompts[index + 1 :]
         self.prompts.remove(request_id)

@@ -25,6 +25,10 @@ from tgforge.plugins.agent.session import (
     JobEnded,
     JobStarted,
     MessageDone,
+    Option,
+    PermissionRequest,
+    Question,
+    QuestionRequest,
     StepStart,
     TextDelta,
     ThoughtDelta,
@@ -37,18 +41,74 @@ from tgforge.plugins.agent.session import (
 JOB_TOOL = "run_command"  # the tool whose call can outlive its turn
 _ENDED = ("completed", "failed")
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.DOTALL)
-DENIED = "denied: the window answers every permission ask with deny"
+DENIED = "denied: you denied this tool call"
 
 
 @dataclass
 class StreamState:
     """What the translation keeps between updates: the block being streamed
     (`text` / `thinking`), every tool call seen (id → name, label, command, status,
-    whether it is a job), and the ids of the tool calls the window denied."""
+    whether it is a job), and the ids of the tool calls the user denied."""
 
     live: str | None = None
     tools: dict[str, dict] = field(default_factory=dict)
     denied: set[str] = field(default_factory=set)
+
+
+@dataclass
+class OpenAsk:
+    """An agent request the window forwarded: the client of the process that sent it and
+    its JSON-RPC id (the answer goes there only), the denied tool call, which option
+    values grant, and a question form's property keys in order."""
+
+    client: object
+    rpc_id: object
+    tool_id: str | None = None
+    allows: dict[str, bool] = field(default_factory=dict)
+    keys: list[str] = field(default_factory=list)
+
+
+_QUESTION_KEY_RE = re.compile(r"q\d+")
+
+
+def permission_event(request_id: str, params: dict) -> tuple[PermissionRequest, OpenAsk]:
+    """A `session/request_permission` → the neutral request, and what answers it."""
+    call = params.get("toolCall") or {}
+    options = [
+        Option(
+            o.get("name") or o["optionId"],
+            o["optionId"],
+            str(o.get("kind", "")).startswith("allow"),
+        )
+        for o in params.get("options") or []
+    ]
+    event = PermissionRequest(
+        request_id, tool_line(call.get("name") or "tool", call.get("rawInput")), options
+    )
+    ask = OpenAsk(None, None, call.get("toolCallId"), {o.value: o.allows for o in options})
+    return event, ask
+
+
+def elicitation_event(request_id: str, params: dict) -> tuple[QuestionRequest, OpenAsk] | None:
+    """An `elicitation/create` form → the neutral questions (one per `q<N>` property
+    with `oneOf` choices), and what answers it; None when the form holds a multi-select
+    question (`type: array`), any other kind of field, or no question."""
+    if params.get("mode") != "form":
+        return None
+    properties = (params.get("requestedSchema") or {}).get("properties") or {}
+    keys = [k for k in properties if _QUESTION_KEY_RE.fullmatch(k)]
+    questions = []
+    for key in keys:
+        choices = properties[key].get("oneOf")
+        if properties[key].get("type") != "string" or not choices:
+            return None
+        title = properties[key].get("title") or key
+        questions.append(
+            Question(title, [Option(c.get("title") or c["const"], c["const"]) for c in choices])
+        )
+    if not questions:
+        return None
+    return QuestionRequest(request_id, questions), OpenAsk(None, None, keys=keys)
 
 
 def _content_text(update: dict) -> str:
@@ -94,7 +154,8 @@ def _tool_end(state: StreamState, tool_id: str, tool: dict, status: str, update:
         output = DENIED
     else:
         output = _tool_output(update) if status == "failed" else ""
-    out = [ToolEnd(tool_id, status, output)]
+    denied = (tool["command"] or tool["label"]) if tool_id in state.denied else None
+    out = [ToolEnd(tool_id, status, output, denied)]
     if tool["job"]:
         out.append(JobEnded(tool_id, "✓" if status == "completed" else "✗"))
     return out

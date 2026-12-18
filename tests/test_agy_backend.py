@@ -115,7 +115,8 @@ def test_a_denied_tool_ends_failed_with_the_denial():
     state.denied.add(update["toolCallId"])
     _events(state, message("tool_call_in_progress", toolCallId=update["toolCallId"]))
     end = _events(state, message("tool_call_failed_denied"))
-    assert end == [ToolEnd(update["toolCallId"], "failed", backend.DENIED)]
+    command = "sleep 6; echo hello-probe"  # the call the in-progress update started
+    assert end == [ToolEnd(update["toolCallId"], "failed", backend.DENIED, command)]
     turn = TurnState()
     apply(turn, ToolStart(update["toolCallId"], "run_command", update["rawInput"]))
     apply(turn, end[0])

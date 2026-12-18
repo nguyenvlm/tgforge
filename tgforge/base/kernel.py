@@ -970,7 +970,9 @@ class Topic:
         tx, window = self._tx, self.window
         await self.run_message_call(lambda: tx.delete_msg(window, msg_id))
 
-    async def ask_buttons(self, text, options, timeout=300, announce=None, cancel=True):
+    async def ask_buttons(
+        self, text, options, timeout=300, announce=None, cancel=True, on_shown=None
+    ):
         return await self._core.ask_buttons(
             self.window,
             text,
@@ -978,6 +980,7 @@ class Topic:
             timeout=timeout,
             announce=announce,
             cancel=cancel,
+            on_shown=on_shown,
         )
 
     async def menu(self, title, options):
@@ -2837,21 +2840,47 @@ class Kernel:
             service, window, payload = info
             await self.call_service(service, window, payload)
 
-    async def _in_window(self, window, call):
-        """Run a message-posting call through the window's own send order."""
+    async def _in_window(self, window, call, orphaned=None):
+        """Run a message-posting call through the window's own send order. `orphaned`
+        (`async (result)`) settles what the call posted when its caller was cancelled
+        before it landed (a prompt's buttons must never stay on screen unanswered): it
+        runs once the call returns, or at the cancel when the call had returned first.
+        A call still queued when its caller leaves never runs."""
+        state = {"left": False, "landed": []}
+
+        async def landing():
+            result = await call()
+            if state["left"] and orphaned is not None and result is not None:
+                await orphaned(result)
+            else:
+                state["landed"].append(result)
+            return result
+
         inst = self.instances.get(window)
-        return await (inst.run_message_call(call) if inst is not None else call())
+        try:
+            return await (inst.run_message_call(landing) if inst is not None else landing())
+        except asyncio.CancelledError:
+            state["left"] = True
+            if orphaned is not None and state["landed"] and state["landed"][0] is not None:
+                await asyncio.shield(orphaned(state["landed"][0]))
+            raise
 
     def uptime(self) -> float:
         return time.monotonic() - self._start_mono
 
     # ── Interaction helpers ────────────────────────────────────────
 
-    async def ask_buttons(self, window, text, options, timeout=300, announce=None, cancel=True):
+    async def ask_buttons(
+        self, window, text, options, timeout=300, announce=None, cancel=True, on_shown=None
+    ):
         """Ask a one-tap choice. A Cancel option is appended by default — pass
         `cancel=False` to omit it, or a string to relabel it; tapping it (or a
-        timeout) returns None. `announce(label) -> str` rewrites the prompt in place
-        to reflect the pick (buttons drop); without it the buttons are just removed."""
+        timeout) returns None. `timeout=None` waits until a tap or the caller's task is
+        cancelled. `announce(label) -> str` rewrites the prompt in place to reflect the
+        pick (buttons drop); without it the buttons are just removed. A task cancelled
+        while the prompt waits drops its buttons the same way, `announce(None)` giving
+        the text (None: the buttons alone go). `await on_shown(message_id)` runs once
+        the prompt is on screen."""
         opts = list(options)
         if cancel:
             opts.append((cancel if isinstance(cancel, str) else "Cancel", CANCEL))
@@ -2863,23 +2892,41 @@ class Kernel:
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending_callbacks[pid] = fut
         try:
-            msg_id = await self._in_window(window, lambda: tx.send(window, text, reply_markup=kb))
+            msg_id = await self._in_window(
+                window,
+                lambda: tx.send(window, text, reply_markup=kb),
+                lambda posted: self._settle_prompt(window, posted, opts, None, announce, True),
+            )
             if msg_id is None:
                 return None, None  # the prompt never rendered — don't hang for the timeout
             try:
+                if on_shown is not None:
+                    await on_shown(msg_id)
                 idx = await asyncio.wait_for(fut, timeout)
             except TimeoutError:
                 idx = None
+            except asyncio.CancelledError:  # the asker gave up: the buttons must not stay
+                await asyncio.shield(
+                    self._settle_prompt(window, msg_id, opts, None, announce, True)
+                )
+                raise
         finally:
             self.pending_callbacks.pop(pid, None)
         await self._settle_prompt(window, msg_id, opts, idx, announce)
         value = opts[idx][1] if idx is not None else None
         return (None if value == CANCEL else value), msg_id
 
-    async def _settle_prompt(self, window, message_id, options, idx, announce) -> None:
+    async def _settle_prompt(
+        self, window, message_id, options, idx, announce, cancelled: bool = False
+    ) -> None:
         tx = self.transport_for(window)
-        if announce is not None:
+        if cancelled:
+            text = announce(None) if announce is not None else None
+        elif announce is not None:
             text = announce(options[idx][0]) if idx is not None else "⏱ timed out"
+        else:
+            text = None
+        if text is not None:
             await tx.edit(window, message_id, text)
         else:
             await tx.set_buttons(window, message_id, None)
@@ -2911,7 +2958,9 @@ class Kernel:
                 kb = ui.stacked_choices(["✖ Cancel"], pid)
                 self.pending_callbacks[pid] = fut  # before the prompt is visible
                 msg_id = await self._in_window(
-                    window, lambda: tx.send(window, prompt, reply_markup=kb)
+                    window,
+                    lambda: tx.send(window, prompt, reply_markup=kb),
+                    lambda posted: self._strip_markup(window, posted),
                 )
                 if msg_id is None:
                     return None  # the prompt never rendered — don't hang for the timeout
@@ -3024,7 +3073,9 @@ class Kernel:
         try:
             if msg_id is None:
                 msg_id = await self._in_window(
-                    window, lambda: tx.send(window, text, reply_markup=kb)
+                    window,
+                    lambda: tx.send(window, text, reply_markup=kb),
+                    lambda posted: self._strip_markup(window, posted),
                 )
                 if msg_id is None:
                     return None, None  # the menu never rendered — don't hang for the timeout

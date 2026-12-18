@@ -1,8 +1,8 @@
 """The agy window's turns, end to end over a scripted `agy acp` (agy_fakes): the
 session start, a prompted turn, the fold signal, cancel, wake turns ending on the
-transcript marker, the denied permission ask, revive with the history replay dropped,
-a process exit with queued messages, wake-turn tokens and `/cancel`, and image blocks.
-"Below" == a higher message id."""
+transcript marker, revive with the history replay dropped, a process exit with queued
+messages, wake-turn tokens and `/cancel`, and image blocks (the permission and question
+requests: `test_agy_requests.py`). "Below" == a higher message id."""
 
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ from agy_fakes import (
 from claude_fakes import THREAD, screen, texts
 
 from tgforge.plugins.agent.window import ATTACHED_HEAD, SESSION_BRIEF, UNDELIVERED_NOTE
-from tgforge.plugins.agy.backend import DENIED
 
 
 def _user(c, text):
@@ -293,64 +292,6 @@ def test_two_jobs_finishing_together_run_one_wake_turn(tmp_path, monkeypatch):
         await settle(c, t, rounds=8)
         assert not t.turn_open
         assert last_message(c).startswith("BOTH")
-        await t.on_close()
-
-    asyncio.run(scenario())
-
-
-def test_a_permission_ask_is_denied_and_the_denied_tool_shows(tmp_path):
-    """`default` mode: the ask is answered with the deny option at once; the tool's
-    failed update marks it denied in the timeline, and the turn ends with no reply."""
-
-    async def scenario():
-        c = client(tmp_path, permission_mode="default")
-        t = window(c, tmp_path)
-        await t.submit("touch it", reply_to=_user(c, "touch it"))
-        agent = t.agents[0]
-        ask = message("request_permission_default")
-        tool = ask["params"]["toolCall"]
-        agent.send(
-            message(
-                "tool_call_in_progress",
-                **{k: tool[k] for k in ("toolCallId", "rawInput", "args", "title", "name")},
-            )
-        )
-        agent.send(ask)
-        await settle(c, t)
-        answer = [m for m in agent.received if m.get("id") == ask["id"] and "result" in m]
-        assert answer == [
-            {
-                "jsonrpc": "2.0",
-                "id": ask["id"],
-                "result": {"outcome": {"outcome": "selected", "optionId": "deny"}},
-            }
-        ]
-        agent.send(message("tool_call_failed_denied"))
-        _reply(agent, 0, "prompt_reply_end_turn")
-        await settle(c, t)
-        timeline = " ".join(c.bot.rich.values()) + " ".join(texts(c))
-        assert (
-            "touch c7-file &amp;&amp; ls -l c7-file" in timeline
-            or "touch c7-file && ls -l c7-file" in timeline
-        )
-        assert DENIED in timeline
-        assert "(no reply)" in texts(c)
-        await t.on_close()
-
-    asyncio.run(scenario())
-
-
-def test_a_permission_ask_in_auto_mode_is_denied_too(tmp_path):
-    async def scenario():
-        c = client(tmp_path)  # auto
-        t = window(c, tmp_path)
-        await t.submit("go", reply_to=_user(c, "go"))
-        agent = t.agents[0]
-        ask = message("request_permission")
-        agent.send(ask)
-        await settle(c, t)
-        answer = [m for m in agent.received if m.get("id") == ask["id"] and "result" in m]
-        assert answer[0]["result"]["outcome"]["optionId"] == "deny"
         await t.on_close()
 
     asyncio.run(scenario())

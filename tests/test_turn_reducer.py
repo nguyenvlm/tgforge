@@ -134,3 +134,33 @@ def test_reducer_feeds_render_timeline():
     assert n_tools == 1
     assert n_narr == 1
     assert lines == ["💬 narr", "💻 Bash: ls"]
+
+
+def _denied_turn(*after):
+    """A turn whose tool call the user denied, then `after` events."""
+    st = TurnState()
+    session.apply(st, session.ToolStart("c1", "run_command", {"CommandLine": "rm -rf x"}))
+    session.apply(st, session.ToolEnd("c1", "failed", "denied", denied="rm -rf x"))
+    for ev in after:
+        session.apply(st, ev)
+    return st
+
+
+def test_a_turn_ending_on_a_denied_call_names_the_denial():
+    answer = finalize_answer(_denied_turn(), "")
+    assert answer.text == "⚠️ Claude stopped: rm -rf x was denied"
+
+
+def test_trailing_thinking_after_the_denied_call_still_names_it():
+    after = [session.ThoughtDelta("hm"), session.BlockDone("thinking")]
+    assert "was denied" in finalize_answer(_denied_turn(*after), "").text
+
+
+def test_a_denial_followed_by_more_work_or_text_is_not_named():
+    later_tool = _denied_turn(session.ToolStart("c2", "run_command", {"CommandLine": "ls"}))
+    assert finalize_answer(later_tool, "").text == "(no reply)"
+    assert finalize_answer(_denied_turn(), "I could not run it.").text == "I could not run it."
+
+
+def test_a_cancelled_turn_after_a_denial_stays_cancelled():
+    assert finalize_answer(_denied_turn(), "", cancel_requested=True).text == "(cancelled)"
