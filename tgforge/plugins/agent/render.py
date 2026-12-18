@@ -167,6 +167,21 @@ def strip_suggest(text: str) -> str:
     return _ATTACH_RE.sub("", _SUGGEST_RE.sub("", text)).strip()
 
 
+_MARKERS = ("[[suggest]]", "[[attach]]")
+
+
+def strip_live_markers(text: str) -> str:
+    """`strip_suggest` for a text still streaming: also drops a last line that is the
+    start of a marker (`[`, `[[sugg`, `[[suggest]]`), which the full-line patterns miss
+    until a character follows it."""
+    text = strip_suggest(text)
+    head, _, last = text.rpartition("\n")
+    line = last.strip()
+    if line and any(m.startswith(line) for m in _MARKERS):
+        return head.strip()
+    return text
+
+
 def extract_attachments(text: str) -> tuple[str, list[str]]:
     """Pull every `[[attach]] /path [| /path ...]` line out of the answer; returns
     the answer without them and the path list (empty when absent)."""

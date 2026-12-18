@@ -68,6 +68,7 @@ from tgforge.plugins.agent.render import (
     quota_part,
     render_timeline,
     status_head,
+    strip_live_markers,
 )
 from tgforge.plugins.agent.session import (
     TURN_EVENTS,
@@ -1174,7 +1175,7 @@ class AgentTopic(Topic):
         )
         lines, _, _ = render_timeline(turn.timeline, drop_last_text=False)
         thinking = "".join(turn.thinking_parts).strip()
-        answer = "".join(turn.preview_parts).strip()
+        answer = strip_live_markers("".join(turn.preview_parts))
         if thinking:
             lines.append(f"🧠 {thinking}")
         if answer:
