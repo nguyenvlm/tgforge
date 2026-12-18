@@ -203,6 +203,29 @@ def test_the_reader_keeps_reading_while_a_request_waits(tmp_path, name):
 
 
 @BACKENDS
+def test_the_live_card_never_shows_a_suggest_or_attach_marker(tmp_path, name):
+    """The streamed answer's `[[suggest]]` / `[[attach]]` lines — whole, or half
+    streamed at the end of the text — are not drawn on the live card."""
+
+    async def scenario(d):
+        d.says("The answer.\n[[suggest]] yes | no\n[[attach]] /tmp/report.txt")
+        await d.settle()
+        card = d.t._live_view(d.t.turn)
+        assert "The answer." in card and "[[" not in card
+        for streaming in ("[", "[[", "[[sugg", "[[suggest]]", "[[attach]]  ", "[[suggest]] y"):
+            d.t.turn.preview_parts = ["More text.\n" + streaming]
+            card = d.t._live_view(d.t.turn)
+            assert "More text." in card and "[[" not in card and not card.endswith("["), streaming
+        for last in ("X", "[1]", "a", "- [ ]"):  # not a marker's start: the line stays
+            d.t.turn.preview_parts = ["More text.\n" + last]
+            assert d.t._live_view(d.t.turn).rstrip().endswith(last), last
+        d.t.turn.preview_parts = ["see [[suggest]] inline and [1] a list"]
+        assert "see [[suggest]] inline" in d.t._live_view(d.t.turn)  # not a marker line
+
+    run(name, tmp_path, scenario)
+
+
+@BACKENDS
 def test_a_menu_opened_while_a_request_waits_leaves_it_answerable(tmp_path, name):
     async def scenario(d):
         request_id = d.ask_permission()
