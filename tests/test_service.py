@@ -34,6 +34,35 @@ def test_macos_install_writes_plist_and_loads(tmp_path, monkeypatch):
     assert ["launchctl", "load", "-w", str(dest)] in calls
 
 
+def test_macos_plist_keeps_the_bot_alive_after_a_clean_exit(tmp_path, monkeypatch):
+    """A SIGTERM from outside launchd drains the bot to exit 0; KeepAlive true starts
+    it again (a SuccessfulExit=false dict would leave it down)."""
+    monkeypatch.setattr(service, "IS_MACOS", True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(service, "_exec_start", lambda: "/opt/tgforge")
+    _capture(monkeypatch)
+
+    body = service.install_unit("demo", tmp_path / "home").read_text()
+    assert "<key>KeepAlive</key><true/>" in body
+    assert "SuccessfulExit" not in body
+
+
+def test_linux_unit_restarts_the_bot_after_a_clean_exit(tmp_path, monkeypatch):
+    """A SIGTERM from outside systemd drains the bot to exit 0; Restart=always starts
+    it again (Restart=on-failure would leave it down)."""
+    monkeypatch.setattr(service, "IS_MACOS", False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(service, "_exec_start", lambda: "/opt/tgforge")
+    calls = _capture(monkeypatch)
+
+    dest = service.install_unit("demo", tmp_path / "home")
+    assert dest == tmp_path / ".config" / "systemd" / "user" / "demo.service"
+    lines = dest.read_text().splitlines()
+    assert "Restart=always" in lines
+    assert not any(line.startswith("Restart=") and line != "Restart=always" for line in lines)
+    assert ["systemctl", "--user", "enable", "--now", "demo"] in calls
+
+
 def test_macos_uninstall_unloads_and_removes(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "IS_MACOS", True)
     monkeypatch.setenv("HOME", str(tmp_path))

@@ -3,14 +3,16 @@ whether it's running, and a detached restart that never self-waits (a plain
 restart from inside a bot-driven turn would deadlock against the graceful drain).
 
 Two backends, picked by platform: systemd --user on Linux, launchd LaunchAgent on
-macOS. Both grant the main process a drain window on stop (systemd
-KillMode=mixed + TimeoutStopSec, launchd ExitTimeOut) and both wait, before even
-issuing the restart, while any bot-driven agent CLI process (`claude` or `agy`) is
-still alive in any window — a live turn, a /compact, a subagent, or a CLI kept alive
-between turns for its background job (so a job whose CLI still runs does hold it) — so
-a restart never interrupts another window's in-flight work. A job whose CLI has ended
-(it runs on, its CLI gone) does not hold it. The wait is bounded (a 60-min cap), then it
-restarts anyway.
+macOS. Both start the bot again after any exit, a clean one included (systemd
+Restart=always, launchd KeepAlive), so a SIGTERM from outside the manager never leaves
+it down; only a stop through the manager does. Both grant the main process a drain
+window on stop (systemd KillMode=mixed + TimeoutStopSec, launchd ExitTimeOut) and
+both wait, before even issuing the restart, while any bot-driven agent CLI process
+(`claude` or `agy`) is still alive in any window — a live turn, a /compact, a
+subagent, or a CLI kept alive between turns for its background job (so a job whose
+CLI still runs does hold it) — so a restart never interrupts another window's
+in-flight work. A job whose CLI has ended (it runs on, its CLI gone) does not hold it.
+The wait is bounded (a 60-min cap), then it restarts anyway.
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory={home}
 ExecStart={exec_start} run
-Restart=on-failure
+Restart=always
 RestartSec=3
 KillMode=mixed
 TimeoutStopSec={drain}
@@ -63,7 +65,7 @@ _PLIST = """<?xml version="1.0" encoding="UTF-8"?>
   </array>
   <key>WorkingDirectory</key><string>{home}</string>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>KeepAlive</key><true/>
   <key>ExitTimeOut</key><integer>{drain}</integer>
   <key>ProcessType</key><string>Background</string>
 </dict>
