@@ -19,6 +19,7 @@ from agy_fakes import (
     SESSION,
     TABLE,
     client,
+    fast_transcript,
     last_message,
     message,
     session_db,
@@ -590,14 +591,16 @@ def test_kill_mid_turn_keeps_the_card_below_the_note(tmp_path, monkeypatch):
 # ── a prompted turn's tokens come from its replies ─────────────
 
 
-def test_a_prompted_turn_counts_the_tokens_its_reply_reports(tmp_path):
+def test_a_prompted_turn_counts_the_tokens_its_reply_reports(tmp_path, monkeypatch):
+    fast_transcript(monkeypatch)
+
     async def scenario():
         c = client(tmp_path)
         t = window(c, tmp_path)
         await t.submit("hi", reply_to=_user(c, "hi"))
         await settle(c, t)
         write_steps(t, step("planner_tool_calls"))  # 41 tokens read so far
-        t._drain_transcript()
+        await settle(c, t)
         assert t.turn.tok_base + t.turn.tok_latest == 41
         agent = t.agents[0]
         agent.send(text_chunk("agent_message_chunk", "ANSWER"))

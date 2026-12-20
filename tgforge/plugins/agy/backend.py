@@ -3,21 +3,26 @@ the agent core's neutral events. Pure functions over an explicit `StreamState`, 
 rules are testable against the captured payloads without a process.
 
 Turn boundaries (the window applies them, `driver.py`). agy 1.5.x replies to a prompt
-while its background command runs; agy 1.6 holds the reply until every background
-command it started has ended, so both orders are handled:
+while its background command runs; agy 1.6 holds the reply until everything it left
+running has ended (a background command, a timer or recurring schedule of its `schedule`
+tool, a subagent), so both orders are handled:
 - a prompted turn ends on the `session/prompt` reply of its newest prompt, or, while
   agy holds that reply, on the transcript's answer step (a `PLANNER_RESPONSE` with
   content and no `tool_calls`, after the newest prompt's `USER_INPUT` step) with a
   background `run_command` still running (ACP has not ended it and the transcript showed
   its background task, which names the command): the turn settles, the held reply later
   changes nothing; an answer step read before that mark settles the turn when it lands;
+  with anything else running (ACP does not show a running subagent), the answer step
+  settles the turn once it stood `ANSWER_SETTLE` seconds with no reply (`driver.py`);
 - an earlier prompt's reply while a newer one is outstanding is the fold signal: the
   next prompt joined the running turn;
 - a `run_command` tool call still running when its turn ends is a background job; its
   `tool_call_update` `completed` / `failed` ends it and starts a wake turn;
 - a wake turn (no prompt outstanding) ends on the next transcript step that is a
   `PLANNER_RESPONSE` with no `tool_calls`, or an error step (`ERROR_MESSAGE`, or a step
-  whose status is `ERROR`); agy's 300 s "still running" `SYSTEM_MESSAGE` opens one;
+  whose status is `ERROR`); the `SYSTEM_MESSAGE` that a timer, a recurring schedule, a
+  subagent or a command (ended, or still running after 300 s) sends agy opens one when
+  no turn runs (`wakes_agy`);
 - each streamed chunk carries `messageId: step-N`, N the transcript step: a new N closes
   the block, and a chunk of a step the transcript already settled or ended is dropped.
 """
@@ -47,16 +52,16 @@ from tgforge.plugins.agent.session import (
     Usage,
 )
 
-JOB_TOOL = "run_command"  # the tool whose call can outlive its turn
+JOB_TOOL = "run_command"  # the tool whose call can outlive its turn as a job
+SCHEDULE_TOOL = "schedule"  # its call runs until its timer fired, a recurring one for good
 _ENDED = ("completed", "failed")
 _STEP_ID_RE = re.compile(r"step-(\d+)")
 _TASK_COMMAND_RE = re.compile(r"Task Description: (.*?)\nTask logs are available", re.DOTALL)
+_SCHEDULE_TASK_RE = re.compile(r"Task Description: (?:Timer|Cron): ")
 _SKILL_PATH_RE = re.compile(r"(?:^|/)skills/([^/]+)/SKILL\.md$")
 READ_TOOLS = ("read_file", "view_file")  # agy has no skill tool: it opens the skill file
 BACKGROUND_TASK = "Tool is running as a background task"
-_STILL_RUNNING_RE = re.compile(
-    r"sender=\S+/task-\d+\s+priority=\S+\s+content=Background command is still running after"
-)
+_TASK_MESSAGE_RE = re.compile(r"\[Message\] timestamp=\S+ sender=\S+ priority=\S+ content=")
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.DOTALL)
 DENIED = "denied: you denied this tool call"
 
@@ -326,13 +331,14 @@ def wake_end(step: dict) -> str | None:
 
 def is_background_task(step: dict) -> bool:
     """A transcript step that shows a command running in the background: a `GENERIC`
-    step with status `RUNNING` whose text says so (a timer task is no command)."""
+    step with status `RUNNING` whose text says so (a timer or a recurring schedule is no
+    command)."""
     content = step.get("content") or ""
     return (
         step.get("type") == "GENERIC"
         and step.get("status") == "RUNNING"
         and BACKGROUND_TASK in content
-        and "Task Description: Timer:" not in content
+        and _SCHEDULE_TASK_RE.search(content) is None
     )
 
 
@@ -391,6 +397,23 @@ def has_running_command(state: StreamState) -> bool:
     )
 
 
+def has_unmarked_command(state: StreamState) -> bool:
+    """Whether ACP shows a `run_command` running that the transcript has not shown in the
+    background: a synchronous one whose end update lags, or one whose mark is still to come."""
+    return any(
+        t["name"] == JOB_TOOL and not t["background"] and t["status"] not in _ENDED
+        for t in state.tools.values()
+    )
+
+
+def has_running_schedule(state: StreamState) -> bool:
+    """Whether a timer or a recurring schedule still runs. agy replies at once when the
+    call says `IsDaemon`, so no held reply shows that one."""
+    return any(
+        t["name"] == SCHEDULE_TOOL and t["status"] not in _ENDED for t in state.tools.values()
+    )
+
+
 def is_answer_step(step: dict) -> bool:
     """A model step that answers: a `PLANNER_RESPONSE` with content and no `tool_calls`."""
     return (
@@ -424,11 +447,12 @@ def answer_block(state: StreamState, step_index: int | None, content: str) -> li
     return out + [BlockDone("text", content), MessageDone()]
 
 
-def still_running_notice(step: dict) -> bool:
-    """agy's own wake: the `SYSTEM_MESSAGE` it writes when a background command is
-    still running after 300 s."""
+def wakes_agy(step: dict) -> bool:
+    """Whether a step is the message a background task or a subagent sent agy (a
+    `SYSTEM_MESSAGE` with a sender): agy always goes on after it, in the running turn or,
+    when idle, in one of its own."""
     return step.get("type") == "SYSTEM_MESSAGE" and bool(
-        _STILL_RUNNING_RE.search(step.get("content") or "")
+        _TASK_MESSAGE_RE.search(step.get("content") or "")
     )
 
 

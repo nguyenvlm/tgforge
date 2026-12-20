@@ -409,6 +409,15 @@ class AgentTopic(Topic):
         backend whose jobs outlive their CLI)."""
         return []
 
+    def _keeps_process(self) -> bool:
+        """Whether the idle process still runs something its end would take down, so the
+        idle release waits: its jobs, and what else a backend knows of."""
+        return bool(self._held_jobs())
+
+    def _held_until(self) -> str:
+        """What a kept process waits for, as a `/mode` reply and `/status` say it."""
+        return "its job ends" if self._held_jobs() else "its background work ends"
+
     def _running_mode(self) -> str:
         """The permission mode this window's process runs in: the app's, unless the
         backend holds a process started under another one."""
@@ -1130,11 +1139,11 @@ class AgentTopic(Topic):
             self.mirror_offset = path.stat().st_size
 
     async def _release_idle(self):
-        """End the process after RELEASE_IDLE_SEC of quiet; while it runs a job
-        (`_held_jobs`) the wait starts over, so the release follows the last job's end."""
+        """End the process after RELEASE_IDLE_SEC of quiet; while something runs in it
+        (`_keeps_process`) the wait starts over, so the release follows the last end."""
         try:
             await asyncio.sleep(RELEASE_IDLE_SEC)
-            while self._held_jobs():
+            while self._keeps_process():
                 await asyncio.sleep(RELEASE_IDLE_SEC)
         except asyncio.CancelledError:
             return
@@ -1714,9 +1723,13 @@ class AgentTopic(Topic):
         await self.close()
 
     def close_warning(self) -> str:
-        """Closing ends the process, and a process holding jobs takes them down."""
+        """Closing ends the process, and what still runs in it goes down with it."""
         held = self._held_jobs()
-        return f"This also stops the running job ({', '.join(held)})." if held else ""
+        if held:
+            return f"This also stops the running job ({', '.join(held)})."
+        if self._keeps_process():
+            return f"This also stops what {self.agent_name} still runs in the background."
+        return ""
 
     @command("/cancel", "interrupt the running turn", icon="✖️")
     async def cancel(self, ctx):
@@ -1736,6 +1749,11 @@ class AgentTopic(Topic):
             await self.send(
                 f"no running turn to cancel — {running} background job(s) still going; "
                 "/kill stops one"
+            )
+        elif self._keeps_process():
+            await self.send(
+                f"no running turn to cancel — {self.agent_name} still has background work; "
+                f"ask {self.agent_name} to cancel it"
             )
         else:
             await self.send("nothing to cancel — no turn is running")
@@ -1854,9 +1872,10 @@ class AgentTopic(Topic):
         await self.backend_set_option("mode", choice)
         running = self._running_mode()
         note = f"permission mode → {choice}"
-        if running != choice:  # the process is kept for its job (its end would take it down)
+        if running != choice:  # the process is kept for what it runs (its end takes it down)
             jobs = ", ".join(self._held_jobs())
-            note += f" — this window keeps running {running} until its job ends ({jobs})"
+            note += f" — this window keeps running {running} until {self._held_until()}"
+            note += f" ({jobs})" if jobs else ""
         await self.send(note)
 
     @command("/status", "show this session's state", icon="🗒", inline=True)
@@ -1870,7 +1889,7 @@ class AgentTopic(Topic):
 
     def _mode_label(self) -> str:
         running, app = self._running_mode(), self.plugin.permission_mode
-        return running if running == app else f"{running} (→ {app} after its job ends)"
+        return running if running == app else f"{running} (→ {app} after {self._held_until()})"
 
     @command("/model", "switch the model, or edit the offered list", icon="🧠")
     async def model_cmd(self, ctx):
