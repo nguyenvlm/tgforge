@@ -217,14 +217,12 @@ def test_a_held_answer_is_an_answer_step_with_a_background_command_running():
 
 def test_only_a_background_task_step_marks_a_command_background():
     running, done = STEPS["generic_running"], {**STEPS["generic_running"], "status": "DONE"}
-    timer = {
-        **running,
-        "content": running["content"].replace("sleep 8; echo bg-1", "Timer: 20s, Prompt: x"),
-    }
     assert backend.is_background_task(running)
     assert not backend.is_background_task(done)  # a finished tool step
     assert not backend.is_background_task({**running, "content": "Created At: x\nOther"})
-    assert not backend.is_background_task(timer)  # a timer task is no command
+    assert not backend.is_background_task(STEPS["timer_running"])  # a timer is no command
+    assert not backend.is_background_task(STEPS["cron_running"])  # nor a recurring schedule
+    assert not backend.is_background_task(STEPS["subagent_started"])
     assert not backend.is_background_task(STEPS["planner_final"])
 
 
@@ -326,11 +324,39 @@ def test_every_mark_tells_the_window_to_recheck():
     assert state.marked  # a call started that a task step named first
 
 
-def test_only_the_300s_notice_opens_a_wake_turn():
-    assert backend.still_running_notice(STEPS["system_still_running"])
-    assert not backend.still_running_notice(STEPS["system_task_finished"])
-    assert not backend.still_running_notice(STEPS["system_reminder"])
-    assert not backend.still_running_notice(STEPS["held_planner_answer"])
+def test_every_message_of_a_background_task_or_a_subagent_wakes_agy():
+    for name in ("still_running", "timer_fired", "cron_fired", "subagent_report", "task_finished"):
+        assert backend.wakes_agy(STEPS[f"system_{name}"]), name
+    for name in ("system_reminder", "held_planner_answer", "timer_running"):
+        assert not backend.wakes_agy(STEPS[name]), name
+
+
+def test_a_schedule_runs_until_its_call_ends():
+    state = backend.StreamState()
+    _events(state, message("held_job_tool_call"), message("subagent_tool_call"))
+    assert not backend.has_running_schedule(state)
+    _events(state, message("cron_tool_call"), message("timer_tool_call"))
+    backend.forget_ended(state)  # a turn's end keeps what still runs
+    assert backend.has_running_schedule(state)
+    _events(state, message("timer_completed"))
+    assert backend.has_running_schedule(state)  # the recurring one
+    _events(state, message("timer_completed", toolCallId="call_cron", status="failed"))
+    assert not backend.has_running_schedule(state)
+
+
+def test_an_unmarked_command_runs_until_its_mark_or_its_end():
+    state = backend.StreamState()
+    assert not backend.has_unmarked_command(state)
+    _events(state, message("timer_tool_call"), message("subagent_tool_call"))
+    assert not backend.has_unmarked_command(state)  # no commands
+    _events(state, message("held_job_tool_call"))
+    assert backend.has_unmarked_command(state)
+    backend.note_background_task(state)
+    assert not backend.has_unmarked_command(state)  # shown in the background
+    _events(state, message("held_job_tool_call", toolCallId="sync"))
+    assert backend.has_unmarked_command(state)
+    _events(state, message("held_job_completed", toolCallId="sync"))
+    assert not backend.has_unmarked_command(state)
 
 
 # ── a run_command's line (result 9) ────────────────────────────────

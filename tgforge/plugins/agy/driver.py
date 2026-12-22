@@ -19,6 +19,7 @@ import pty
 import re
 import shutil
 import time
+from collections import deque
 from pathlib import Path
 
 from tgforge.base.kernel import (
@@ -31,6 +32,7 @@ from tgforge.base.kernel import (
 )
 from tgforge.plugins.agent import background as jobs
 from tgforge.plugins.agent.session import (
+    TURN_EVENTS,
     PromptFolded,
     RequestClosed,
     TokenTotal,
@@ -68,6 +70,9 @@ DEFAULT_PERMISSION_MODE = "auto"
 EFFORTS = ("low", "medium", "high", "xhigh")  # ACP's `thought_level` values
 # the transcript poll: the interval the wake-turn measurement watched the file at
 TRANSCRIPT_POLL = 0.25
+# ours: how long an answer step stands with no reply and no ACP update before its turn
+# settles on it (with nothing held, the captured replies came up to 0.3 s before the step)
+ANSWER_SETTLE = 2.0
 LOGIN_WINDOW = 60  # seconds agy's sign-in waits for its code
 IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 # ours: how long a `/usage` run may take (it does no model work; the captured run reports
@@ -102,12 +107,15 @@ class AgyTopic(AgentTopic):
         # prompts agy would refuse while a request waits (id reserved, params): sent once
         # no request waits; their ids are in `prompts` already
         self.held_prompts: list[tuple[str, dict]] = []
-        # prompts whose turn settled at its answer step while agy holds their reply (a
-        # background command runs): out of `prompts`, their reply changes nothing
+        # prompts whose turn settled at its answer step while agy holds their reply
+        # (something it started still runs): out of `prompts`, their reply changes nothing
         self.settled_prompts: set[str] = set()
-        # the newest answer step (with its USER_INPUT count) read while no background
-        # command was running yet: re-checked when a command gets its background mark
-        self.answer_candidate: tuple[dict, int] | None = None
+        # the newest answer step (with its USER_INPUT count and when it was read) read
+        # while no background command was running: re-checked at each transcript poll
+        self.answer_candidate: tuple[dict, int, float] | None = None
+        # a cancel went to agy and no prompt since: agy stopped all it ran, reports those
+        # ends (some twice) and writes nothing more, so nothing opens a turn
+        self.cancelled = False
         self.prompts_sent = 0  # prompts sent since the spawn: each gets one `USER_INPUT` step
         self.input_steps = 0  # `USER_INPUT` steps read since the spawn
         self.prompt_params: dict[str, dict] = {}  # the params of each outstanding prompt
@@ -119,6 +127,9 @@ class AgyTopic(AgentTopic):
         # tears down only once the exit is noticed (stdout's end)
         self.ended_proc = None
         self.transcript_offset = 0  # bytes of the transcript the backend has read
+        # the transcript steps read and not handled yet, each with the `USER_INPUT` steps
+        # read up to it: handled in order, so each one meets the turn it belongs to
+        self.steps: deque[tuple[dict, int]] = deque()
         self.session_model: str | None = None  # the session's model when the window sets none
         # the session's own defaults: the `model` / `thought_level` values its first
         # session/new or session/load reply carried (kept with the session id)
@@ -138,6 +149,7 @@ class AgyTopic(AgentTopic):
         self.answer_candidate = None
         self.prompts_sent = 0
         self.input_steps = 0
+        self.steps.clear()
         self.prompt_params = {}
 
     # ── Paths ──────────────────────────────────────────────────────
@@ -211,12 +223,25 @@ class AgyTopic(AgentTopic):
             return []
         return [t["label"] for t in self.background_tasks.values() if t["done"] is None]
 
+    def _keeps_process(self) -> bool:
+        """A job, a schedule, a prompt whose reply agy holds (a subagent shows in nothing
+        else) or the answer to a message just read still runs in the process and ends
+        with it."""
+        return super()._keeps_process() or (
+            self.backend_alive()
+            and (
+                bool(self.settled_prompts)
+                or backend.has_running_schedule(self.stream)
+                or any(backend.wakes_agy(step) for step, _ in self.steps)
+            )
+        )
+
     def _running_mode(self) -> str:
-        """`skip` is a launch flag, so a process kept for its job keeps its side of a
+        """`skip` is a launch flag, so a process kept for what it runs keeps its side of a
         `skip` switch until it is respawned; every other mode switches live, and a busy
         turn with no job ends its process, so the switch applies from the next turn."""
         app = self.plugin.permission_mode
-        if not self._held_jobs() or (SKIP_MODE not in (app, self.spawned_mode)):
+        if not self._keeps_process() or (SKIP_MODE not in (app, self.spawned_mode)):
             return app
         return self.applied.get("mode") or self.spawned_mode or app  # skip sets no option
 
@@ -351,6 +376,7 @@ class AgyTopic(AgentTopic):
                 data = base64.b64encode(path.read_bytes()).decode()
                 blocks.append({"type": "image", "mimeType": mime, "data": data})
         params = {"sessionId": self.session_id, "prompt": blocks}
+        self.cancelled = False
         if self.requests:  # agy refuses a prompt while a request waits: it goes after
             prompt_id = self.acp.reserve_id()
             self.held_prompts.append((prompt_id, params))
@@ -368,6 +394,7 @@ class AgyTopic(AgentTopic):
         return prompt_id
 
     async def backend_cancel(self) -> bool:
+        self.cancelled = True
         return await self.acp.notify("session/cancel", {"sessionId": self.session_id})
 
     async def backend_cancelled(self) -> None:
@@ -379,9 +406,11 @@ class AgyTopic(AgentTopic):
     async def backend_set_option(self, name: str, value: str | None) -> None:
         """A live, idle session takes a model, effort or mode at once; one mid-turn
         takes it before the next turn; a reset to the default (no value) sends the
-        session's own default; `skip` (or leaving it) needs a respawn, after the jobs end."""
+        session's own default; `skip` (or leaving it) needs a respawn, once nothing
+        runs in the process."""
         if name == "mode" and SKIP_MODE in (value, self.spawned_mode):
-            self._respawn_idle()  # a process running a job keeps it: the next spawn's
+            if not self._keeps_process():  # else the next spawn's
+                self._respawn_idle()
         elif self.backend_alive() and not self.busy:
             await self._sync_options()  # a reset to default sends the session's own
 
@@ -411,6 +440,7 @@ class AgyTopic(AgentTopic):
         """No request waits any more: the prompts held for it go to agy."""
         held, self.held_prompts = self.held_prompts, []
         for prompt_id, params in held:
+            self.cancelled = False
             try:
                 await self.acp.send_request(
                     "session/prompt", params, wait=False, request_id=prompt_id
@@ -500,9 +530,13 @@ class AgyTopic(AgentTopic):
             return
         if kind is ToolEnd and not self.turn_open:
             return  # a job's tool line belongs to the turn that started it
-        if kind is backend.JobEnded and not self.turn_open:
+        if self.cancelled and not self.turn_open and kind in TURN_EVENTS:
+            return
+        if kind is backend.JobEnded and not self.turn_open and not self.cancelled:
             await self.on_event(event)  # the job ended between turns: a wake turn opens
-            self._drain_transcript()  # steps already written belong to the earlier turn
+            self._read_transcript()
+            for _ in range(self._earlier_steps()):
+                self.steps.popleft()
             self._open_next_turn()
             self.wake_counting = self.turn_open and not self.prompts
             return
@@ -588,24 +622,30 @@ class AgyTopic(AgentTopic):
             self.backend_end()
 
     def _idle_without_prompts(self) -> bool:
-        """Nothing runs, waits or is queued, and no settled prompt still waits for its
-        reply: the process may end."""
+        """No turn runs, nothing waits or is queued, and nothing runs in the process
+        (`_keeps_process`): it may end."""
         return (
             self.backend_alive()
             and not self.turn_open
             and not self.busy
             and not self.pending_writes
             and not self.prompts
-            and not self.settled_prompts
-            and not any(x["done"] is None for x in self.background_tasks.values())
+            and not self._keeps_process()
         )
 
     async def _close_turn(self, subtype: str, is_error: bool = False, text: str | None = None):
-        """End the running turn: the streamed block closes, the transcript is read up
-        to now, every `run_command` still running becomes a job."""
+        """End the running turn: the streamed block closes, every `run_command` still
+        running becomes a job. `text`: the answer of the step that ends it (the steps
+        after it are the next turn's); None: a reply or a cancel ends it, and the steps
+        written up to now are its own (a cancel's with no exception, see
+        `_earlier_steps`)."""
         for event in backend.close_block(self.stream):
             await self.on_event(event)
-        self._drain_transcript()
+        if text is None and not self._turn_ending():
+            self._read_transcript()
+            own = len(self.steps) if subtype == "cancelled" else self._earlier_steps()
+            for _ in range(own):
+                self._fold_step(self.steps.popleft()[0])
         for event in backend.running_jobs(self.stream):
             await self.on_event(event)
         backend.forget_ended(self.stream)
@@ -616,7 +656,7 @@ class AgyTopic(AgentTopic):
         self.answer_candidate = None
         outcome = await self._end_turn(answer, subtype=subtype, is_error=is_error)
         self.plugin.poll_quota(self)
-        if outcome == TURN_IDLE and not self.settled_prompts:
+        if outcome == TURN_IDLE and not self._keeps_process():
             self.backend_end()  # a process agy still holds a prompt in ends on its reply
 
     # ── Transcript ─────────────────────────────────────────────────
@@ -624,7 +664,20 @@ class AgyTopic(AgentTopic):
         try:
             while True:
                 await asyncio.sleep(TRANSCRIPT_POLL)
-                for step, inputs in self._drain_transcript(wakes=True):
+                self._read_transcript()
+                # a turn another path is ending still shows as open: its next steps wait
+                while self.steps and not self._turn_ending():
+                    head = self.steps[0]
+                    if backend.wakes_agy(head[0]):
+                        # still queued meanwhile: a reply landing now ends no process
+                        await self._recheck_answer(went_on=True)
+                        if not self.steps or self.steps[0] is not head:
+                            continue  # another turn's end took it
+                    step, inputs = self.steps.popleft()
+                    if not self.turn_open and not self.cancelled and backend.wakes_agy(step):
+                        self._open_next_turn()
+                        self.wake_counting = not self.prompts
+                    self._fold_step(step)
                     end = backend.wake_end(step)
                     if end and self.turn_open and not self.prompts:
                         backend.end_step(self.stream, step.get("step_index"))
@@ -633,10 +686,13 @@ class AgyTopic(AgentTopic):
                     elif self._answers_prompt(step, inputs):
                         if backend.held_answer(step, self.stream):
                             await self._settle_held_turn(step)
-                        else:  # no background command known yet: it may come
-                            self.answer_candidate = (step, inputs)
-                    elif step.get("type") in ("PLANNER_RESPONSE", "USER_INPUT"):
-                        self.answer_candidate = None  # the turn went on: that step is stale
+                        else:  # the reply is due, or a background mark still to come
+                            self.answer_candidate = (step, inputs, time.monotonic())
+                    elif step.get("type") in (
+                        "PLANNER_RESPONSE",
+                        "USER_INPUT",
+                    ) or backend.wakes_agy(step):
+                        self.answer_candidate = None  # the turn goes on: that step is stale
                 await self._recheck_answer()
         except Exception as error:
             LOGGER.exception("agy transcript reader error (%s)", self.name)
@@ -654,27 +710,41 @@ class AgyTopic(AgentTopic):
             and backend.is_answer_step(step)
         )
 
-    async def _recheck_answer(self) -> None:
-        """A command got its background mark (from the transcript or from ACP): the answer
-        step read before it settles the turn (agy holds the prompt's reply until the
-        command ends). Only the transcript loop settles, once per poll."""
-        if not self.stream.marked:
+    async def _recheck_answer(self, went_on: bool = False) -> None:
+        """The kept answer step settles the turn when a command got its background mark
+        (from the transcript or from ACP), when a message woke agy after it (`went_on`),
+        or when the reply did not come (`_reply_held`): agy holds it until what it started
+        ends. Only the transcript loop settles."""
+        marked, self.stream.marked = self.stream.marked, False
+        if self.answer_candidate is None:
             return
-        self.stream.marked = False
-        candidate, self.answer_candidate = self.answer_candidate, None
-        if candidate is None:
+        step, inputs, read_at = self.answer_candidate
+        if not self._answers_prompt(step, inputs):
             return
-        step, inputs = candidate
-        if self._answers_prompt(step, inputs) and backend.held_answer(step, self.stream):
+        if (
+            (marked and backend.held_answer(step, self.stream))
+            or (went_on and self._may_settle())
+            or self._reply_held(read_at)
+        ):
+            self.answer_candidate = None
             await self._settle_held_turn(step)
-        else:
-            self.answer_candidate = candidate
+
+    def _reply_held(self, read_at: float) -> bool:
+        """agy holds the reply of an answer step read at `read_at`: it stood, with no ACP
+        update either, for `ANSWER_SETTLE`."""
+        quiet = time.monotonic() - max(read_at, self.last_reader_event)
+        return quiet >= ANSWER_SETTLE and self._may_settle()
+
+    def _may_settle(self) -> bool:
+        """Not while a request waits for the user (the turn's end would close it) or a
+        command may still be a synchronous one."""
+        return not self.requests and not backend.has_unmarked_command(self.stream)
 
     async def _settle_held_turn(self, step: dict) -> None:
-        """The turn's answer step, with a command still running: agy holds the prompt's
-        reply until the command ends, so the turn settles here. Its prompts move to
-        `settled_prompts` (their replies change nothing), the running command becomes a
-        job, and its end opens a wake turn. The turn's count is its transcript steps'."""
+        """The turn's answer step, with something agy started still running: agy holds the
+        prompt's reply until it ends, so the turn settles here. Its prompts move to
+        `settled_prompts` (their replies change nothing), a running command becomes a job
+        whose end opens a wake turn. The turn's count is its transcript steps'."""
         for prompt_id in self.prompts:  # the answer follows every outstanding prompt's input
             self._fold_prompt(prompt_id)
         self.settled_prompts.update(self.prompts)
@@ -684,47 +754,57 @@ class AgyTopic(AgentTopic):
             await self.on_event(event)
         await self._close_turn("end_turn", text=content)
 
-    def _drain_transcript(self, wakes: bool = False) -> list[tuple[dict, int]]:
-        """Read the transcript's new complete lines; their token counts fold into the
-        running turn. Returns the new steps, each with the `USER_INPUT` steps read up to
-        it. `wakes`: agy's 300 s still-running notice opens a wake turn when none runs."""
+    def _read_transcript(self) -> None:
+        """Queue the transcript's new complete lines as `steps`; a background task's step
+        marks its command at once."""
         path = self._transcript_path()
         if path is None:
-            return []
+            return
         try:
             size = path.stat().st_size
         except OSError:
-            return []
+            return
         if size <= self.transcript_offset:
-            return []
+            return
         with open(path, "rb") as f:
             f.seek(self.transcript_offset)
             chunk = f.read(size - self.transcript_offset)
         end = chunk.rfind(b"\n")
         if end < 0:
-            return []
+            return
         self.transcript_offset += end + 1
-        read: list[tuple[dict, int]] = []
         for step in backend.parse_steps(chunk[: end + 1].decode("utf-8", errors="replace")):
             if step.get("type") == "USER_INPUT":
                 self.input_steps += 1
-            read.append((step, self.input_steps))
+            self.steps.append((step, self.input_steps))
             if backend.is_background_task(step):
                 backend.note_background_task(self.stream, backend.task_command(step))
-            # a step opens no turn, but agy's own still-running notice
-            if wakes and not self.turn_open and backend.still_running_notice(step):
-                self._open_next_turn()
-                self.wake_counting = not self.prompts
-            if not self.turn_open:
-                continue
-            if self.wake_counting:
-                if step.get("type") == "USER_INPUT":
-                    self.wake_counting = False  # a prompt joined: the replies count on
-                elif isinstance(step.get("output_tokens"), int):
-                    self.wake_tokens += step["output_tokens"]
-            for event in backend.step_events(step):
-                apply(self.turn, event)
-        return read
+
+    def _turn_ending(self) -> bool:
+        """The open turn's end already runs (it waits for the chat's sends)."""
+        return self.turn_open and self.turn.ending
+
+    def _earlier_steps(self) -> int:
+        """How many of the queued steps belong to the turn that ends now, or ended last: a
+        message that wakes agy after that turn's answer starts the next turn's."""
+        answered = not self.turn_open or self.answer_candidate is not None
+        for index, (step, _) in enumerate(self.steps):
+            if answered and backend.wakes_agy(step):
+                return index
+            answered = answered or backend.is_answer_step(step)
+        return len(self.steps)
+
+    def _fold_step(self, step: dict) -> None:
+        """A step's token count joins the running turn, if one runs."""
+        if not self.turn_open:
+            return
+        if self.wake_counting:
+            if step.get("type") == "USER_INPUT":
+                self.wake_counting = False  # a prompt joined: the replies count on
+            elif isinstance(step.get("output_tokens"), int):
+                self.wake_tokens += step["output_tokens"]
+        for event in backend.step_events(step):
+            apply(self.turn, event)
 
 
 class Agy(AgentPlugin):

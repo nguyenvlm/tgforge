@@ -247,5 +247,8 @@ async def settle(c: TestClient, t: AgyTopic, rounds: int = 5) -> None:
         await c.core.flush_frames()
 
 
-def fast_transcript(monkeypatch) -> None:
+def fast_transcript(monkeypatch, answer_settle: float = 60.0) -> None:
+    """Poll the transcript fast; `answer_settle`: how long an answer step waits for its
+    reply (long by default, so a slow machine never settles a turn whose reply is due)."""
     monkeypatch.setattr(agy_driver, "TRANSCRIPT_POLL", 0.01)
+    monkeypatch.setattr(agy_driver, "ANSWER_SETTLE", answer_settle)
