@@ -19,7 +19,8 @@ import time
 from tgforge.base.config import BotConfig
 from tgforge.base.kernel import LOGGER, Kernel, Transport, notice_exception, setup_logging
 
-SLACK_INSTALL = 'uv pip install "tgforge[slack]"'
+# From git: the PyPI name `tgforge` is another project.
+SLACK_INSTALL = 'uv pip install "tgforge[slack] @ git+https://github.com/nguyenvlm/tgforge"'
 SOURCE_BACKOFF = 5.0  # s before a stopped platform loop is restarted, doubling
 SOURCE_BACKOFF_MAX = 120.0  # s: the longest wait between restarts
 FULL_COLLECTION_WARN = 0.1  # s: a full collection this long pauses the event loop
