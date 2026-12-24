@@ -4,7 +4,7 @@ Agent-facing architecture + invariants for working in this repo. `CLAUDE.md` sym
 
 ## Dev basics
 
-- Branches: `main` (default) + `dev`, both long-lived and protected (PR-only). Land via a feature branch → PR into `dev`; `dev` → `main` promotes.
+- Branches: `dev` (default) + `main`, both long-lived and protected (PR-only). Land via a feature branch → PR into `dev`; `dev` → `main` promotes.
 - Tooling: uv-managed venv (Python 3.12, `uv pip install -e ".[dev]"`); ruff only (`ruff format` + `ruff check --fix`), format only files you changed.
 - Tests run hermetically through the repo venv (`uv pip install -e ".[dev]"`, then `env -u VIRTUAL_ENV .venv/bin/python -m pytest`) — MockBot under the real `TelegramAdapter` via `tgforge.testing.TestClient`; the Slack tests run the real `SlackAdapter` over a fake Web API client (`tests/slack_fakes.py`); no network or token.
 - Design conventions: few files (framework core in `base/kernel.py`, satellite one-concept modules are the exception); a name says what it does; repo text stays generic — neutral example names (`mybot`), no personal identifiers, no live bot names.

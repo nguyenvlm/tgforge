@@ -75,7 +75,7 @@ The browser starts on the first diagram (about 1.3 s) and closes after 5 idle mi
 
 ## Slack
 
-Slack support is an extra: `uv pip install "tgforge[slack]"` (a `slack` block without it stops at startup with this command).
+Slack support is an extra: `uv pip install "tgforge[slack] @ git+https://github.com/nguyenvlm/tgforge"` (a `slack` block without it stops at startup with this command).
 
 1. Create a Slack app from this manifest (api.slack.com/apps → Create New App → From a manifest):
 

@@ -160,8 +160,17 @@ def test_a_slack_block_without_the_extra_fails_with_the_install_command(monkeypa
         monkeypatch.setitem(sys.modules, name, None)  # the extra not installed
     monkeypatch.delitem(sys.modules, "tgforge.base.slack", raising=False)
     cfg = BotConfig(slack={"bot_token": "xoxb", "app_token": "xapp"})
-    with pytest.raises(SystemExit, match=r'uv pip install "tgforge\[slack\]"'):
+    command = 'uv pip install "tgforge[slack] @ git+https://github.com/nguyenvlm/tgforge"'
+    with pytest.raises(SystemExit) as stop:
         platform_transports(cfg)
+    assert str(stop.value).endswith(command)  # from git: PyPI's `tgforge` is another project
+
+
+def test_the_readme_gives_the_slack_install_command_the_startup_check_prints():
+    from tgforge.base.app import SLACK_INSTALL
+
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    assert f"`{SLACK_INSTALL}`" in readme
 
 
 # ── window keys ─────────────────────────────────────────────────────
