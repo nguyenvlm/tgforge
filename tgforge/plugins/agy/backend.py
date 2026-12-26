@@ -60,6 +60,21 @@ _TASK_COMMAND_RE = re.compile(r"Task Description: (.*?)\nTask logs are available
 _SCHEDULE_TASK_RE = re.compile(r"Task Description: (?:Timer|Cron): ")
 _SKILL_PATH_RE = re.compile(r"(?:^|/)skills/([^/]+)/SKILL\.md$")
 READ_TOOLS = ("read_file", "view_file")  # agy has no skill tool: it opens the skill file
+# The keys naming the file a call works on: its tool line shows that path.
+FILE_KEYS = ("AbsolutePath", "Path", "TargetFile", "DirectoryPath")
+# A call with no file and no `toolSummary` shows these short fields of its input.
+SHORT_FIELDS = {
+    "call_mcp_tool": ("ServerName", "ToolName"),
+    "find_by_name": ("Pattern",),
+    "generate_image": ("ImageName",),
+    "grep_search": ("Query",),
+    "invoke_subagent": ("TypeName", "Role"),
+    "manage_task": ("Action", "TaskId"),
+    "read_url_content": ("Url",),
+    "schedule": ("CronExpression", "DurationSeconds"),
+    "search_web": ("query",),
+    "send_message": ("Recipient",),
+}
 BACKGROUND_TASK = "Tool is running as a background task"
 _TASK_MESSAGE_RE = re.compile(r"\[Message\] timestamp=\S+ sender=\S+ priority=\S+ content=")
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.DOTALL)
@@ -193,9 +208,9 @@ def _tool_input(update: dict):
 def command_line_shown(tool_input: dict) -> str | None:
     """What a `run_command` line shows of its call: its `toolSummary`, else the command's
     first non-empty line, then ` …` when later lines were dropped; None without either."""
-    summary = tool_input.get("toolSummary")
-    if isinstance(summary, str) and summary.strip():
-        return summary.strip()
+    summary = _field_text(tool_input, "toolSummary")
+    if summary:
+        return summary
     command = tool_input.get("CommandLine")
     lines = [line.strip() for line in command.splitlines() if line.strip()] if command else []
     if not lines:
@@ -203,12 +218,33 @@ def command_line_shown(tool_input: dict) -> str | None:
     return f"{lines[0]} …" if len(lines) > 1 else lines[0]
 
 
+def _field_text(tool_input: dict, key: str) -> str | None:
+    """A call field as shown text: a string stripped, or a number as text (a bool is an
+    int, so it shows too); None when empty or of another type."""
+    value = tool_input.get(key)
+    if isinstance(value, str):
+        return value.strip() or None
+    return str(value) if isinstance(value, (int, float)) else None
+
+
+def _short_detail(name: str, tool_input: dict) -> str | None:
+    """What any other call's line shows: the file path it works on, else its
+    `toolSummary`, else its tool's `SHORT_FIELDS` joined by ` · `; None without any
+    (never a content field: a file's text, a prompt or a message body)."""
+    for key in (*FILE_KEYS, "toolSummary"):
+        text = _field_text(tool_input, key)
+        if text:
+            return text
+    shown = [_field_text(tool_input, key) for key in SHORT_FIELDS.get(name, ())]
+    return " · ".join(text for text in shown if text) or None
+
+
 def tool_display(name: str, tool_input) -> tuple[str, object]:
     """The name and input a tool line is drawn from. A `run_command`'s command line is cut
     to `command_line_shown`; a `read_file` / `view_file` of `skills/<name>/SKILL.md` is
-    the Skill line a Claude window shows (agy has no skill tool); every other call keeps
-    its own. The full command stays on the tool entry (`/kill` matches it) and in the
-    permission request."""
+    the Skill line a Claude window shows (agy has no skill tool); every other call shows
+    `_short_detail`, or its name alone. The full command stays on the tool entry (`/kill`
+    matches it), and the permission request shows the whole call."""
     if not isinstance(tool_input, dict):
         return name, tool_input
     if name == JOB_TOOL:
@@ -219,7 +255,8 @@ def tool_display(name: str, tool_input) -> tuple[str, object]:
         match = _SKILL_PATH_RE.search(path) if isinstance(path, str) else None
         if match:
             return "Skill", {"skill": match.group(1)}
-    return name, tool_input
+    detail = _short_detail(name, tool_input)
+    return name, {"detail": detail} if detail else {}
 
 
 def _tool_end(state: StreamState, tool_id: str, tool: dict, status: str, update: dict) -> list:

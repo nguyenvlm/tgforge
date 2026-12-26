@@ -392,12 +392,94 @@ def test_a_run_command_line_without_a_summary_shows_the_first_line():
     )
 
 
-def test_another_tools_line_keeps_its_own_input():
-    """Only a `run_command` is shown by its summary: any other tool's line is drawn from
-    its own input, whatever it carries."""
+def test_a_file_tools_line_shows_its_path_over_its_summary():
     raw = {"AbsolutePath": "/home/user/notes.txt", "toolSummary": "Read the notes"}
     update = message("held_job_tool_call", name="view_file", rawInput=raw, args=raw)
     assert _timeline_line(update)[0] == "🔧 view_file: /home/user/notes.txt"
+
+
+FILE_TEXT = "# Plan\n\nline one\nline two\n" * 50
+
+
+def _call_line(name, **raw):
+    return _timeline_line(message("held_job_tool_call", name=name, rawInput=raw, args=raw))[0]
+
+
+def test_a_file_write_or_edit_shows_its_path_never_its_content():
+    """A write's or an edit's line never carries the file's text."""
+    path = "/home/user/work/plan.md"
+    cases = [
+        ("write_file", {"Content": FILE_TEXT, "Overwrite": True, "Path": path}),
+        (
+            "write_to_file",
+            {
+                "ArtifactMetadata": '{"Summary": "x"}',
+                "CodeContent": FILE_TEXT,
+                "Description": "Write the plan",
+                "Overwrite": False,
+                "TargetFile": path,
+                "toolAction": "Writing plan.md",
+                "toolSummary": "Write plan.md",
+            },
+        ),
+        ("edit_file", {"Edits": [{"Target": FILE_TEXT, "Replacement": "y"}], "Path": path}),
+        ("edit_file", {"Path": path, "Replacement": FILE_TEXT, "Target": FILE_TEXT}),
+        (
+            "replace_file_content",
+            {
+                "AllowMultiple": False,
+                "Description": "Fix the plan",
+                "EndLine": 74,
+                "Instruction": "Fix it",
+                "ReplacementContent": FILE_TEXT,
+                "StartLine": 32,
+                "TargetContent": FILE_TEXT,
+                "TargetFile": path,
+                "toolAction": "Editing plan.md",
+                "toolSummary": "Fix plan.md",
+            },
+        ),
+    ]
+    for name, raw in cases:
+        assert _call_line(name, **raw) == f"🔧 {name}: {path}", name
+    assert _call_line("list_dir", DirectoryPath="/home/user/work") == (
+        "🔧 list_dir: /home/user/work"
+    )
+
+
+def test_a_call_with_no_file_shows_its_summary():
+    raw = {"Query": "def main", "SearchPath": "/home/user/work", "toolSummary": "Find main"}
+    assert _call_line("grep_search", **raw) == "🔧 grep_search: Find main"
+
+
+def test_a_call_with_no_file_and_no_summary_shows_its_short_fields():
+    assert _call_line("send_message", Message=FILE_TEXT, Recipient="reviewer") == (
+        "🔧 send_message: reviewer"
+    )
+    assert _call_line("invoke_subagent", Prompt=FILE_TEXT, Role="tester", TypeName="general") == (
+        "🔧 invoke_subagent: general · tester"
+    )
+    raw = {"Arguments": {"text": FILE_TEXT}, "ServerName": "docs", "ToolName": "search"}
+    assert _call_line("call_mcp_tool", **raw) == "🔧 call_mcp_tool: docs · search"
+    assert _call_line("schedule", DurationSeconds=300, Prompt=FILE_TEXT) == "🔧 schedule: 300"
+    assert _call_line("schedule", CronExpression="*/5 * * * *", Prompt=FILE_TEXT) == (
+        "🔧 schedule: */5 * * * *"
+    )
+
+
+def test_a_call_with_nothing_short_shows_its_name_alone():
+    assert _call_line("new_tool", Body=FILE_TEXT) == "🔧 new_tool"
+    assert _call_line("schedule", Prompt=FILE_TEXT, IsDaemon=True) == "🔧 schedule"
+    assert _call_line("ask_question", questions=[{"title": "Which?"}]) == "🔧 ask_question"
+
+
+def test_the_mirror_shows_a_file_write_by_its_path():
+    import json
+
+    path = "/home/user/work/plan.md"
+    args = {"Content": json.dumps(FILE_TEXT), "Overwrite": "true", "Path": json.dumps(path)}
+    step = {**STEPS["planner_tool_calls"], "tool_calls": [{"name": "write_file", "args": args}]}
+    assert backend.mirror_parse(json.dumps(step) + "\n")[1] == [f"🔧 write_file: {path}"]
 
 
 SKILL_PATH = "/home/user/work/.agents/skills/plan/SKILL.md"
@@ -490,9 +572,9 @@ def test_the_mirror_shows_the_same_run_command_line():
     ]
     other = {
         **STEPS["planner_tool_calls"],
-        "tool_calls": [{"name": "view_file", "args": {"Query": json.dumps("needle")}}],
+        "tool_calls": [{"name": "view_file", "args": {"AbsolutePath": json.dumps("/tmp/a.txt")}}],
     }
-    assert backend.mirror_parse(json.dumps(other) + "\n")[1] == ["🔧 view_file: needle"]
+    assert backend.mirror_parse(json.dumps(other) + "\n")[1] == ["🔧 view_file: /tmp/a.txt"]
 
 
 def test_usage_and_title_updates():
